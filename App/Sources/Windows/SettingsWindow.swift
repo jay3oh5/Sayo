@@ -68,7 +68,7 @@ final class MainWindowController: NSWindowController {
 }
 
 enum MainSection: String, CaseIterable, Identifiable {
-    case history, dictionary
+    case history, dictionary, modes
     case general, dictation, privacy, advanced
     case about
     var id: String { rawValue }
@@ -77,6 +77,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         switch self {
         case .history: return "History"
         case .dictionary: return "Dictionary"
+        case .modes: return "Modes"
         case .general: return "General"
         case .dictation: return "Dictation"
         case .privacy: return "Privacy & Storage"
@@ -89,6 +90,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         switch self {
         case .history: return "clock.arrow.circlepath"
         case .dictionary: return "character.book.closed.fill"
+        case .modes: return "slider.horizontal.3"
         case .general: return "gearshape.fill"
         case .dictation: return "waveform"
         case .privacy: return "hand.raised.fill"
@@ -101,6 +103,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         switch self {
         case .history: return JotUI.Colors.gBlue
         case .dictionary: return Color(nsColor: .systemOrange)
+        case .modes: return Color(nsColor: .systemPurple)
         case .general: return Color(nsColor: .systemGray)
         case .dictation: return Color(nsColor: .systemTeal)
         case .privacy: return Color(nsColor: .systemGreen)
@@ -109,7 +112,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         }
     }
 
-    static let dataSections: [MainSection] = [.history, .dictionary]
+    static let dataSections: [MainSection] = [.history, .dictionary, .modes]
     static let settingsSections: [MainSection] = [.general, .dictation, .privacy, .advanced, .about]
 }
 
@@ -137,11 +140,12 @@ private struct MainView: View {
         switch section {
         case .history: return "1"
         case .dictionary: return "2"
-        case .general: return "3"
-        case .dictation: return "4"
-        case .privacy: return "5"
-        case .advanced: return "6"
-        case .about: return "7"
+        case .modes: return "3"
+        case .general: return "4"
+        case .dictation: return "5"
+        case .privacy: return "6"
+        case .advanced: return "7"
+        case .about: return "8"
         }
     }
 
@@ -187,6 +191,8 @@ private struct MainView: View {
                 }
             case .dictionary:
                 DictionaryView()
+            case .modes:
+                ModesView()
             case .general:
                 GeneralPane().formStyle(.grouped)
             case .dictation:
@@ -266,26 +272,88 @@ struct GeneralPane: View {
     private let settings = SettingsStore()
 
     @State private var hotkey = SettingsStore().hotkeyKey
+    @State private var dictationChord = SettingsStore().dictationChord
+    @State private var pasteLastShortcut = SettingsStore().pasteLastShortcut
+    @State private var cycleModeShortcut = SettingsStore().cycleModeShortcut
     @State private var doubleTapLock = SettingsStore().doubleTapLockEnabled
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
         Form {
             Section {
-                Picker("Dictation key", selection: $hotkey) {
+                Picker("Modifier key", selection: $hotkey) {
                     ForEach(HotkeyKey.allCases, id: \.self) { key in
                         Text(key.displayName).tag(key)
                     }
                 }
+                .disabled(dictationChord != nil)
                 .onChange(of: hotkey) { _, newKey in
                     settings.setHotkeyKey(newKey)
                 }
+
+                ShortcutRecorderRow(
+                    title: "Custom dictation chord",
+                    placeholder: "Use modifier key above",
+                    shortcut: $dictationChord,
+                    otherShortcuts: {
+                        var list: [(label: String, shortcut: GlobalShortcut)] = []
+                        if let pasteLastShortcut { list.append((label: "Paste Last Transcript", shortcut: pasteLastShortcut)) }
+                        if let cycleModeShortcut { list.append((label: "Cycle Writing Mode", shortcut: cycleModeShortcut)) }
+                        return list
+                    },
+                    onCommit: { newChord in
+                        settings.setDictationChord(newChord)
+                    }
+                )
+
                 Toggle("Double-tap to lock hands-free", isOn: $doubleTapLock)
                     .onChange(of: doubleTapLock) { _, enabled in
                         settings.setDoubleTapLock(enabled)
                     }
+            } header: {
+                Text("Dictation Key")
             } footer: {
-                Text("Hold to talk. Tap Space while holding to go hands-free. Esc cancels.")
+                if dictationChord != nil {
+                    Text("Hold your custom chord to talk (Sayo suppresses its keystrokes while active). Clear it to go back to a bare modifier key. Esc cancels.")
+                } else {
+                    Text("Hold to talk. Tap Space while holding to go hands-free. Esc cancels. Set a custom chord if your external keyboard lacks an fn key.")
+                }
+            }
+
+            Section {
+                ShortcutRecorderRow(
+                    title: "Paste Last Transcript",
+                    placeholder: "Not set",
+                    shortcut: $pasteLastShortcut,
+                    otherShortcuts: {
+                        var list: [(label: String, shortcut: GlobalShortcut)] = []
+                        if let dictationChord { list.append((label: "Custom dictation chord", shortcut: dictationChord)) }
+                        if let cycleModeShortcut { list.append((label: "Cycle Writing Mode", shortcut: cycleModeShortcut)) }
+                        return list
+                    },
+                    onCommit: { newShortcut in
+                        settings.setPasteLastShortcut(newShortcut)
+                    }
+                )
+
+                ShortcutRecorderRow(
+                    title: "Cycle Writing Mode",
+                    placeholder: "Not set",
+                    shortcut: $cycleModeShortcut,
+                    otherShortcuts: {
+                        var list: [(label: String, shortcut: GlobalShortcut)] = []
+                        if let dictationChord { list.append((label: "Custom dictation chord", shortcut: dictationChord)) }
+                        if let pasteLastShortcut { list.append((label: "Paste Last Transcript", shortcut: pasteLastShortcut)) }
+                        return list
+                    },
+                    onCommit: { newShortcut in
+                        settings.setCycleModeShortcut(newShortcut)
+                    }
+                )
+            } header: {
+                Text("Global Shortcuts")
+            } footer: {
+                Text("Work from any app without opening the menu bar. Press Backspace while recording to clear, or Esc to cancel.")
             }
 
             Section {
@@ -317,13 +385,19 @@ struct GeneralPane: View {
         .onAppear {
             launchAtLogin = SMAppService.mainApp.status == .enabled
             hotkey = settings.hotkeyKey
+            dictationChord = settings.dictationChord
+            pasteLastShortcut = settings.pasteLastShortcut
+            cycleModeShortcut = settings.cycleModeShortcut
             doubleTapLock = settings.doubleTapLockEnabled
         }
-        // The other panes guard the same way; these two can move under us from
+        // The other panes guard the same way; these can move under us from
         // the DEBUG jot://set driver.
         .onReceive(NotificationCenter.default.publisher(for: .gtSettingDidChange).receive(on: RunLoop.main)) { note in
             switch note.object as? String {
             case "hotkeyKey": hotkey = settings.hotkeyKey
+            case "dictationChord": dictationChord = settings.dictationChord
+            case "pasteLastShortcut": pasteLastShortcut = settings.pasteLastShortcut
+            case "cycleModeShortcut": cycleModeShortcut = settings.cycleModeShortcut
             case "doubleTapLock": doubleTapLock = settings.doubleTapLockEnabled
             default: break
             }
@@ -339,6 +413,9 @@ struct DictationPane: View {
     @State private var smartTranscription = SettingsStore().smartTranscriptionEnabled
     @State private var cleanupPass = SettingsStore().smartCleanupPassEnabled
     @State private var showIdleDot = SettingsStore().showIdleIndicator
+    @State private var pillPlacement = SettingsStore().pillPlacement
+    @State private var duckAudio = SettingsStore().duckAudioWhileDictating
+    @State private var duckingLevel = Double(SettingsStore().audioDuckingLevel)
     @State private var noiseHandling = SettingsStore().experimentalNoiseHandling
     @State private var liveTranscription = SettingsStore().liveTranscription
     @State private var legacyEndpoint = SettingsStore().usesLegacyTranscribeEndpoint
@@ -403,8 +480,41 @@ struct DictationPane: View {
                     .onChange(of: sounds) { _, enabled in settings.setSoundsEnabled(enabled) }
                 Toggle("Show resting indicator", isOn: $showIdleDot)
                     .onChange(of: showIdleDot) { _, show in settings.setShowIdleIndicator(show) }
+                Picker("Indicator position", selection: $pillPlacement) {
+                    ForEach(SettingsStore.PillPlacement.allCases, id: \.self) { placement in
+                        Text(placement.displayName).tag(placement)
+                    }
+                }
+                .onChange(of: pillPlacement) { _, placement in
+                    settings.setPillPlacement(placement)
+                }
             } footer: {
-                Text("The resting dot grows into a Dictate button on hover; click it for hands-free. Off = the pill appears only while dictating.")
+                Text("The resting dot grows into a Dictate button on hover; click it for hands-free. \"Near mouse pointer\" anchors the pill near your mouse pointer (not the text caret), clamped inside the active display.")
+            }
+
+            Section {
+                Toggle("Lower system volume while dictating", isOn: $duckAudio)
+                    .onChange(of: duckAudio) { _, enabled in
+                        settings.setDuckAudioWhileDictating(enabled)
+                    }
+                if duckAudio {
+                    HStack(spacing: JotUI.Spacing.s) {
+                        Text("Ducked volume")
+                            .font(JotUI.TypeScale.body())
+                        Slider(value: $duckingLevel, in: 0.0...0.8, step: 0.05)
+                            .onChange(of: duckingLevel) { _, level in
+                                settings.setAudioDuckingLevel(Float(level))
+                            }
+                        Text(duckingLevel <= 0.01 ? "Mute" : "\(Int((duckingLevel * 100).rounded()))%")
+                            .font(JotUI.TypeScale.numeric())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 44, alignment: .trailing)
+                    }
+                }
+            } header: {
+                Text("Background Audio")
+            } footer: {
+                Text("Lowers or mutes Mac output audio while you speak and restores it immediately on release. Falls back to mute or a safe no-op on fixed-level USB DACs.")
             }
 
             Section {
@@ -462,6 +572,9 @@ struct DictationPane: View {
             refreshAudioDevices(mergeNew: true)
             restoreMic = settings.restoreMicAfterDictation
             legacyEndpoint = settings.usesLegacyTranscribeEndpoint
+            pillPlacement = settings.pillPlacement
+            duckAudio = settings.duckAudioWhileDictating
+            duckingLevel = Double(settings.audioDuckingLevel)
         }
         .onDisappear {
             micTest.stopAndCleanup()
@@ -479,6 +592,15 @@ struct DictationPane: View {
             }
             if changedKey == "restoreMicAfterDictation" {
                 restoreMic = settings.restoreMicAfterDictation
+            }
+            if changedKey == "pillPlacement" {
+                pillPlacement = settings.pillPlacement
+            }
+            if changedKey == "duckAudioWhileDictating" {
+                duckAudio = settings.duckAudioWhileDictating
+            }
+            if changedKey == "audioDuckingLevel" {
+                duckingLevel = Double(settings.audioDuckingLevel)
             }
             if changedKey == "smartTranscription" {
                 smartTranscription = settings.smartTranscriptionEnabled

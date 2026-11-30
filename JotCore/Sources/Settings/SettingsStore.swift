@@ -501,6 +501,113 @@ public struct SettingsStore: Sendable {
         Self.set(key.rawValue, forKey: "hotkeyKey")
     }
 
+    // MARK: - Custom dictation chord & global shortcuts
+
+    public var dictationChord: GlobalShortcut? {
+        Self.loadShortcut(forKey: "dictationChord")
+    }
+
+    public func setDictationChord(_ shortcut: GlobalShortcut?) {
+        Self.saveShortcut(shortcut, forKey: "dictationChord")
+    }
+
+    /// Effective dictation trigger: custom modifier+key chord if configured, otherwise bare modifier.
+    public var dictationTrigger: DictationTrigger {
+        if let chord = dictationChord, chord.isValidChord {
+            return .chord(chord)
+        }
+        return .bareModifier(hotkeyKey)
+    }
+
+    public var pasteLastShortcut: GlobalShortcut? {
+        Self.loadShortcut(forKey: "pasteLastShortcut")
+    }
+
+    public func setPasteLastShortcut(_ shortcut: GlobalShortcut?) {
+        Self.saveShortcut(shortcut, forKey: "pasteLastShortcut")
+    }
+
+    public var cycleModeShortcut: GlobalShortcut? {
+        Self.loadShortcut(forKey: "cycleModeShortcut")
+    }
+
+    public func setCycleModeShortcut(_ shortcut: GlobalShortcut?) {
+        Self.saveShortcut(shortcut, forKey: "cycleModeShortcut")
+    }
+
+    private static func loadShortcut(forKey key: String) -> GlobalShortcut? {
+        guard let data = defaults.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(GlobalShortcut.self, from: data)
+    }
+
+    private static func saveShortcut(_ shortcut: GlobalShortcut?, forKey key: String) {
+        if let shortcut, let data = try? JSONEncoder().encode(shortcut) {
+            Self.set(data, forKey: key)
+        } else {
+            Self.set(nil, forKey: key)
+        }
+    }
+
+    // MARK: - HUD placement & audio ducking
+
+    public enum PillPlacement: String, CaseIterable, Codable, Sendable {
+        case bottomCenter
+        case topCenter
+        case nearMousePointer
+
+        public var displayName: String {
+            switch self {
+            case .bottomCenter: return "Bottom center"
+            case .topCenter: return "Top center"
+            case .nearMousePointer: return "Near mouse pointer"
+            }
+        }
+    }
+
+    public var pillPlacement: PillPlacement {
+        (Self.defaults.string(forKey: "pillPlacement")).flatMap(PillPlacement.init(rawValue:)) ?? .bottomCenter
+    }
+
+    public func setPillPlacement(_ placement: PillPlacement) {
+        Self.set(placement.rawValue, forKey: "pillPlacement")
+    }
+
+    /// Opt-in: lower system output volume while dictating and restore on stop/cancel.
+    public var duckAudioWhileDictating: Bool {
+        Self.defaults.bool(forKey: "duckAudioWhileDictating")
+    }
+
+    public func setDuckAudioWhileDictating(_ enabled: Bool) {
+        Self.set(enabled, forKey: "duckAudioWhileDictating")
+    }
+
+    /// Target output volume scalar (`0.0` = mute, up to `0.8`) while ducking is active.
+    public var audioDuckingLevel: Float {
+        guard let stored = Self.defaults.object(forKey: "audioDuckingLevel") as? NSNumber else {
+            return 0.15
+        }
+        return min(0.8, max(0.0, stored.floatValue))
+    }
+
+    public func setAudioDuckingLevel(_ level: Float) {
+        let clamped = min(0.8, max(0.0, level))
+        Self.set(clamped, forKey: "audioDuckingLevel")
+    }
+
+    /// Active writing mode override (`nil` = Auto, match the frontmost app's tone rule).
+    public var activeModeID: String? {
+        let value = Self.defaults.string(forKey: "activeModeID")
+        if value == nil || value?.isEmpty == true || value == WritingMode.autoID {
+            return nil
+        }
+        return value
+    }
+
+    public func setActiveModeID(_ modeID: String?) {
+        let normalized = (modeID?.isEmpty == true || modeID == WritingMode.autoID) ? nil : modeID
+        Self.set(normalized, forKey: "activeModeID")
+    }
+
     /// Experimental: judge speech RELATIVE to the room instead of against fixed
     /// thresholds that assume a quiet one, and (once probed) let macOS suppress
     /// background voices. Off by default until dogfood data earns the flip.

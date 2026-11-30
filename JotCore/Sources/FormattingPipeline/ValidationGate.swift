@@ -56,7 +56,11 @@ public enum ValidationGate {
         return s
     }
 
-    public static func validate(raw: String, cleaned: String) -> Verdict {
+    public static func validate(
+        raw: String,
+        cleaned: String,
+        allowsTransformativeRewrite: Bool = false
+    ) -> Verdict {
         let rawWords = contentWords(of: raw)
         let cleanWords = contentWords(of: cleaned)
 
@@ -77,6 +81,13 @@ public enum ValidationGate {
             return .fail("ai_selfreference")
         }
         guard !rawWords.isEmpty else { return .ok }
+
+        // Transformative modes (e.g. Bullet Points, summaries, translations) legitimately
+        // alter length and word overlap — keep empty/answer/AI-refusal checks above,
+        // skip literal-preservation ratios below.
+        if allowsTransformativeRewrite {
+            return .ok
+        }
 
         let ratio = Double(cleanWords.count) / Double(rawWords.count)
         // Expansion is most dangerous on short raws (hallucinated content), so the

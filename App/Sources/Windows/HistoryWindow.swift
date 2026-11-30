@@ -15,16 +15,20 @@
 import AppKit
 import AVFoundation
 import SwiftUI
+import UniformTypeIdentifiers
 import JotCore
 
 /// The History pane of the main window: proof that nothing is ever lost.
-/// Stats up top, day-grouped searchable list, row → detail sheet with
-/// Cleaned/Raw, audio playback, retry, delete.
+/// Stats up top, filterable day-grouped searchable list, row → detail sheet with
+/// Cleaned/Raw, inline editing, Add to Dictionary, interactive audio scrubber, retry, delete.
 struct HistoryPane: View {
     let store: HistoryStore
     let onRetry: (DictationRecord) -> Void
 
     @State private var query = ""
+    @State private var statusFilter: HistoryStatusFilter = .all
+    @State private var selectedApp: String?
+    @State private var availableApps: [String] = []
     @State private var records: [DictationRecord] = []
     @State private var attention: [DictationRecord] = []
     @State private var groupedTimeline: [(day: String, items: [DictationRecord])] = []
@@ -32,9 +36,13 @@ struct HistoryPane: View {
     @State private var detailRecord: DictationRecord?
     @State private var showAllAttention = false
     @State private var confirmingDiscardAll = false
-    @State private var copiedExport = false
+    @State private var exportFeedback: String?
     @Environment(\.colorScheme) private var scheme
     private var grad: CGFloat { scheme == .dark ? 25 : 0 }
+
+    private var hasActiveFilters: Bool {
+        !query.isEmpty || statusFilter != .all || selectedApp != nil
+    }
 
     private static let dayFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -64,6 +72,14 @@ struct HistoryPane: View {
         .sheet(item: $detailRecord) { record in
             RecordDetailSheet(
                 record: record,
+                onUpdateTranscript: { updated in
+                    if store.updateTranscript(id: record.id, cleanedTranscript: updated) {
+                        var refreshed = record
+                        refreshed.cleanedTranscript = updated.trimmingCharacters(in: .whitespacesAndNewlines)
+                        detailRecord = refreshed
+                        reloadAll()
+                    }
+                },
                 onRetry: { onRetry(record) },
                 onDelete: {
                     store.delete(id: record.id, removeFolder: true)
@@ -74,7 +90,7 @@ struct HistoryPane: View {
         }
     }
 
-    // MARK: - Header (stats + search)
+    // MARK: - Header (stats + search + filters)
 
     private var header: some View {
         VStack(spacing: JotUI.Spacing.s) {
@@ -83,18 +99,31 @@ struct HistoryPane: View {
                 stat(value: "\(stats.totalDictations)", label: "dictations")
                 stat(value: stats.averageWPM > 0 ? "\(stats.averageWPM)" : "—", label: "avg WPM")
                 Spacer()
-                
-                Button(action: exportHistory) {
-                    Label(copiedExport ? "Copied!" : "Export History…",
-                          systemImage: copiedExport ? "checkmark" : "square.and.arrow.up")
+
+                Menu {
+                    Button("Copy as Markdown") {
+                        copyMarkdownExport()
+                    }
+                    Divider()
+                    ForEach(HistoryExportFormat.allCases, id: \.self) { format in
+                        Button("Export \(format.displayName)…") {
+                            exportToFile(format: format)
+                        }
+                    }
+                } label: {
+                    Label(
+                        exportFeedback ?? "Export",
+                        systemImage: exportFeedback != nil ? "checkmark" : "square.and.arrow.up"
+                    )
+                    .font(JotUI.TypeScale.labelSmall(grad: grad))
+                    .foregroundStyle(exportFeedback != nil ? JotUI.Colors.primary : .secondary)
                 }
-                .buttonStyle(.plain)
-                .font(JotUI.TypeScale.labelSmall(grad: grad))
-                .foregroundStyle(copiedExport ? JotUI.Colors.primary : .secondary)
-                .help("Copy all visible dictations to clipboard as Markdown")
-                .accessibilityLabel("Export history to clipboard as Markdown")
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Copy or export visible dictations as Markdown, Plain Text, or JSON")
+                .accessibilityLabel("Export history")
                 .disabled(records.isEmpty)
-                
+
                 HStack(spacing: 3) {
                     ForEach(0..<4, id: \.self) { index in
                         Capsule().fill(JotUI.Colors.brandQuad[index])
@@ -126,6 +155,42 @@ struct HistoryPane: View {
             .padding(.horizontal, JotUI.Spacing.s)
             .padding(.vertical, 7)
             .background(RoundedRectangle(cornerRadius: JotUI.Radius.small).fill(.quaternary.opacity(0.5)))
+
+            HStack(spacing: JotUI.Spacing.s) {
+                Picker("Status", selection: $statusFilter) {
+                    ForEach(HistoryStatusFilter.allCases, id: \.self) { filter in
+                        Text(filter.displayName).tag(filter)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .frame(width: 240)
+                .onChange(of: statusFilter) { _, _ in reloadRecords() }
+
+                if !availableApps.isEmpty || selectedApp != nil {
+                    Picker("App", selection: $selectedApp) {
+                        Text("All Apps").tag(String?.none)
+                        ForEach(availableApps, id: \.self) { app in
+                            Text(app).tag(Optional(app))
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(maxWidth: 180)
+                    .onChange(of: selectedApp) { _, _ in reloadRecords() }
+                }
+
+                Spacer()
+
+                if hasActiveFilters {
+                    Button("Clear Filters") {
+                        clearFilters()
+                    }
+                    .buttonStyle(.link)
+                    .font(JotUI.TypeScale.labelSmall(grad: grad))
+                }
+            }
         }
         .padding(.horizontal, JotUI.Spacing.l)
         .padding(.top, JotUI.Spacing.l)
@@ -362,7 +427,7 @@ struct HistoryPane: View {
     private var emptyState: some View {
         VStack(spacing: JotUI.Spacing.m) {
             Spacer()
-            if query.isEmpty {
+            if !hasActiveFilters {
                 HStack(spacing: 5) {
                     ForEach(0..<4, id: \.self) { index in
                         RoundedRectangle(cornerRadius: 3)
@@ -373,7 +438,7 @@ struct HistoryPane: View {
                 .accessibilityHidden(true)
                 Text("Nothing here yet")
                     .font(JotUI.TypeScale.title(grad: grad))
-                Text("Hold \(SettingsStore().hotkeyKey.displayName) and say hello.")
+                Text("Hold \(SettingsStore().dictationTrigger.displayName) and say hello.")
                     .font(JotUI.TypeScale.body(grad: grad))
                     .foregroundStyle(.secondary)
             } else {
@@ -383,7 +448,7 @@ struct HistoryPane: View {
                     .accessibilityHidden(true)
                 Text("No matching dictations")
                     .font(JotUI.TypeScale.title(grad: grad))
-                Button("Clear Search") { query = "" }
+                Button("Clear Filters") { clearFilters() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
@@ -394,22 +459,47 @@ struct HistoryPane: View {
 
     // MARK: - Actions
 
-    private func exportHistory() {
+    private func clearFilters() {
+        query = ""
+        statusFilter = .all
+        selectedApp = nil
+        reloadRecords()
+    }
+
+    private func copyMarkdownExport() {
         guard !records.isEmpty else { return }
-        var markdown = ""
-        for record in records {
-            let time = record.startedAt.formatted(date: .omitted, time: .shortened)
-            let app = record.targetAppName ?? "Unknown App"
-            let transcript = record.displayText
-            markdown += "### [\(time)] - [\(app)]\n\n\(transcript)\n\n"
-        }
+        let markdown = HistoryExporter.export(records, format: .markdown)
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(markdown, forType: .string)
-        copiedExport = true
+        showExportFeedback("Copied!")
+    }
+
+    private func exportToFile(format: HistoryExportFormat) {
+        guard !records.isEmpty else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = format.defaultFileName
+        panel.canCreateDirectories = true
+        if let contentType = UTType(filenameExtension: format.fileExtension) {
+            panel.allowedContentTypes = [contentType]
+        }
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        let contents = HistoryExporter.export(records, format: format)
+        do {
+            try contents.write(to: destination, atomically: true, encoding: .utf8)
+            showExportFeedback("Exported!")
+        } catch {
+            Log.history.error("History export failed: \(error)")
+        }
+    }
+
+    private func showExportFeedback(_ message: String) {
+        exportFeedback = message
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
-            copiedExport = false
+            if exportFeedback == message {
+                exportFeedback = nil
+            }
         }
     }
 
@@ -429,7 +519,17 @@ struct HistoryPane: View {
     }
 
     private func reloadRecords() {
-        let fetched = store.records(matching: query.isEmpty ? nil : query)
+        let apps = store.distinctAppNames()
+        availableApps = apps
+        if let selectedApp, !apps.contains(selectedApp) {
+            self.selectedApp = nil
+        }
+
+        let fetched = store.records(
+            matching: query.isEmpty ? nil : query,
+            appName: selectedApp,
+            statusFilter: statusFilter
+        )
         records = fetched
 
         var nextAttention: [DictationRecord] = []
@@ -458,28 +558,39 @@ struct HistoryPane: View {
 
 private struct RecordDetailSheet: View {
     let record: DictationRecord
+    let onUpdateTranscript: (String) -> Void
     let onRetry: () -> Void
     let onDelete: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @State private var showRaw = false
+    @State private var isEditing = false
+    @State private var draftText = ""
+    @State private var showingAddWord = false
+    @State private var dictTerm = ""
+    @State private var dictMisspelling = ""
+    @State private var addedDictionaryBanner = false
+
     @State private var player: AVAudioPlayer?
+    @State private var isPlaying = false
     @State private var playbackRate: Float = 1.0
     @State private var currentTime: TimeInterval = 0
+    @State private var audioDuration: TimeInterval = 0
+    @State private var isScrubbing = false
     @State private var audioExists = false
     @State private var playbackTask: Task<Void, Never>?
     private var grad: CGFloat { scheme == .dark ? 25 : 0 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: JotUI.Spacing.m) {
-            HStack {
+            HStack(spacing: JotUI.Spacing.s) {
                 // Native smart transcription formats as it transcribes, so on the
                 // default path there is no separate raw text to compare against —
                 // the two tabs would be byte-identical. A segmented control whose
                 // halves match reads as broken, so it only appears when a second
                 // model actually rewrote something.
-                if hasDistinctRaw {
+                if hasDistinctRaw && !isEditing {
                     Picker("Transcript version", selection: $showRaw) {
                         Text("Cleaned").tag(false)
                         Text("Raw").tag(true)
@@ -489,25 +600,77 @@ private struct RecordDetailSheet: View {
                     .frame(width: 170)
                 }
                 Spacer()
-                Button {
-                    let pasteboard = NSPasteboard.general
-                    pasteboard.clearContents()
-                    pasteboard.setString(shownText, forType: .string)
-                } label: {
-                    Label("Copy", systemImage: "doc.on.doc")
+                if isEditing {
+                    Button("Cancel") {
+                        isEditing = false
+                    }
+                    Button("Save") {
+                        onUpdateTranscript(draftText)
+                        isEditing = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } else {
+                    Button {
+                        draftText = record.cleanedTranscript ?? record.rawTranscript ?? ""
+                        showRaw = false
+                        isEditing = true
+                    } label: {
+                        Label("Edit", systemImage: "pencil")
+                    }
+                    .disabled(record.displayText.isEmpty)
+
+                    Button {
+                        dictTerm = ""
+                        dictMisspelling = ""
+                        showingAddWord = true
+                    } label: {
+                        Label(
+                            addedDictionaryBanner ? "Added!" : "Add Word…",
+                            systemImage: addedDictionaryBanner ? "checkmark" : "character.book.closed"
+                        )
+                    }
+                    .popover(isPresented: $showingAddWord, arrowEdge: .bottom) {
+                        addToDictionaryPopover
+                    }
+
+                    Button {
+                        let pasteboard = NSPasteboard.general
+                        pasteboard.clearContents()
+                        pasteboard.setString(shownText, forType: .string)
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
+                    }
                 }
             }
 
-            ScrollView {
-                Text(shownText)
+            if isEditing {
+                TextEditor(text: $draftText)
                     .font(JotUI.TypeScale.bodyLarge(grad: grad))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .scrollContentBackground(.hidden)
+                    .padding(JotUI.Spacing.s)
+                    .background(
+                        RoundedRectangle(cornerRadius: JotUI.Radius.small)
+                            .fill(Color.primary.opacity(0.04))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: JotUI.Radius.small)
+                            .strokeBorder(JotUI.Colors.primary.opacity(0.35), lineWidth: 1)
+                    )
+                    .frame(minHeight: 120, maxHeight: 260)
+            } else {
+                ScrollView {
+                    Text(shownText)
+                        .font(JotUI.TypeScale.bodyLarge(grad: grad))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(minHeight: 120, maxHeight: 260)
             }
-            .frame(minHeight: 120, maxHeight: 260)
+
+            audioPlayerSection
 
             HStack(spacing: JotUI.Spacing.s) {
-                audioButton
                 Button("Retry Transcription") { onRetry() }
                 Spacer()
                 Button(role: .destructive) { onDelete() } label: {
@@ -552,13 +715,57 @@ private struct RecordDetailSheet: View {
             }
         }
         .padding(JotUI.Spacing.l)
-        .frame(width: 520)
+        .frame(width: 560)
         .onAppear {
-            let cafURL = FileLayout.audioCAF(in: record.folderURL)
-            audioExists = FileManager.default.fileExists(atPath: cafURL.path)
+            loadAudioMetadata()
         }
         .onDisappear {
             stopPlayback()
+        }
+    }
+
+    private var addToDictionaryPopover: some View {
+        VStack(alignment: .leading, spacing: JotUI.Spacing.s) {
+            Text("Add to Dictionary")
+                .font(JotUI.TypeScale.title(grad: grad))
+            TextField("Word or phrase (e.g. Kubernetes)", text: $dictTerm)
+                .textFieldStyle(.roundedBorder)
+            TextField("Gemini hears it as… (optional)", text: $dictMisspelling)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Spacer()
+                Button("Cancel") { showingAddWord = false }
+                Button("Add") {
+                    let misspelling = dictMisspelling.trimmingCharacters(in: .whitespacesAndNewlines)
+                    DictionaryStore().add(
+                        term: dictTerm,
+                        misspelling: misspelling.isEmpty ? nil : misspelling,
+                        isSnippet: false
+                    )
+                    showingAddWord = false
+                    addedDictionaryBanner = true
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        addedDictionaryBanner = false
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(dictTerm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(JotUI.Spacing.m)
+        .frame(width: 300)
+    }
+
+    private func loadAudioMetadata() {
+        let cafURL = FileLayout.audioCAF(in: record.folderURL)
+        audioExists = FileManager.default.fileExists(atPath: cafURL.path)
+        guard audioExists else { return }
+        if let loaded = try? AVAudioPlayer(contentsOf: cafURL) {
+            loaded.enableRate = true
+            loaded.prepareToPlay()
+            player = loaded
+            audioDuration = loaded.duration
         }
     }
 
@@ -566,17 +773,46 @@ private struct RecordDetailSheet: View {
         playbackTask?.cancel()
         playbackTask = Task { @MainActor in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 100_000_000)
+                try? await Task.sleep(nanoseconds: 60_000_000)
                 guard !Task.isCancelled, let activePlayer = player else { break }
                 if activePlayer.isPlaying {
-                    currentTime = activePlayer.currentTime
+                    if !isScrubbing {
+                        currentTime = activePlayer.currentTime
+                    }
                 } else {
-                    player = nil
-                    currentTime = 0
+                    isPlaying = false
+                    if activePlayer.currentTime == 0 {
+                        currentTime = 0
+                    }
                     break
                 }
             }
             playbackTask = nil
+        }
+    }
+
+    private func togglePlayPause() {
+        if player == nil {
+            loadAudioMetadata()
+        }
+        guard let activePlayer = player else { return }
+        if activePlayer.isPlaying {
+            activePlayer.pause()
+            isPlaying = false
+            playbackTask?.cancel()
+            playbackTask = nil
+        } else {
+            if audioDuration > 0, currentTime >= audioDuration - 0.05 {
+                currentTime = 0
+            }
+            activePlayer.currentTime = currentTime
+            activePlayer.rate = playbackRate
+            if activePlayer.play() {
+                isPlaying = true
+                startPlaybackPolling()
+            } else {
+                stopPlayback()
+            }
         }
     }
 
@@ -585,6 +821,7 @@ private struct RecordDetailSheet: View {
         playbackTask = nil
         player?.stop()
         player = nil
+        isPlaying = false
         currentTime = 0
     }
 
@@ -599,62 +836,72 @@ private struct RecordDetailSheet: View {
     }
 
     @ViewBuilder
-    private var audioButton: some View {
-        let cafURL = FileLayout.audioCAF(in: record.folderURL)
+    private var audioPlayerSection: some View {
         if audioExists {
-            HStack(spacing: JotUI.Spacing.m) {
-                Button {
-                    if player?.isPlaying == true {
-                        stopPlayback()
-                    } else {
-                        if player == nil {
-                            player = try? AVAudioPlayer(contentsOf: cafURL)
-                            player?.enableRate = true
+            VStack(alignment: .leading, spacing: JotUI.Spacing.xs) {
+                HStack(spacing: JotUI.Spacing.s) {
+                    Button(action: togglePlayPause) {
+                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                            .frame(width: 14)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityLabel(isPlaying ? "Pause audio" : "Play audio")
+
+                    Slider(
+                        value: $currentTime,
+                        in: 0...max(audioDuration, 0.01),
+                        onEditingChanged: { editing in
+                            isScrubbing = editing
+                            if !editing {
+                                player?.currentTime = currentTime
+                            }
                         }
-                        player?.rate = playbackRate
-                        if player?.play() == true {
-                            startPlaybackPolling()
-                        } else {
-                            stopPlayback()
+                    )
+                    .disabled(audioDuration <= 0)
+                    .onChange(of: currentTime) { _, newValue in
+                        if isScrubbing {
+                            player?.currentTime = newValue
                         }
                     }
-                } label: {
-                    Label(player?.isPlaying == true ? "Stop" : "Play Audio",
-                          systemImage: player?.isPlaying == true ? "stop.fill" : "play.fill")
-                }
-                
-                if player != nil {
+
+                    Text("\(formatTime(currentTime)) / \(formatTime(audioDuration))")
+                        .font(JotUI.TypeScale.labelSmall(grad: grad))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .frame(minWidth: 74, alignment: .trailing)
+
                     Picker("Playback speed", selection: $playbackRate) {
-                        Text("1x").tag(Float(1.0))
-                        Text("1.25x").tag(Float(1.25))
-                        Text("1.5x").tag(Float(1.5))
-                        Text("2x").tag(Float(2.0))
+                        Text("1×").tag(Float(1.0))
+                        Text("1.25×").tag(Float(1.25))
+                        Text("1.5×").tag(Float(1.5))
+                        Text("2×").tag(Float(2.0))
                     }
                     .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 140)
+                    .controlSize(.small)
+                    .frame(width: 68)
                     .onChange(of: playbackRate) { _, newRate in
                         player?.rate = newRate
                     }
-                    
-                    if let duration = player?.duration {
-                        Text("\(formatTime(currentTime)) / \(formatTime(duration))")
-                            .font(JotUI.TypeScale.labelSmall(grad: grad))
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                    }
                 }
             }
+            .padding(.horizontal, JotUI.Spacing.s)
+            .padding(.vertical, JotUI.Spacing.xs)
+            .background(
+                RoundedRectangle(cornerRadius: JotUI.Radius.small)
+                    .fill(Color.primary.opacity(0.04))
+            )
         } else {
             Text("Audio removed by retention policy")
                 .font(JotUI.TypeScale.labelSmall(grad: grad))
                 .foregroundStyle(.secondary)
         }
     }
-    
+
     private func formatTime(_ interval: TimeInterval) -> String {
-        let minutes = Int(interval) / 60
-        let seconds = Int(interval) % 60
+        let clamped = max(0, interval)
+        let minutes = Int(clamped) / 60
+        let seconds = Int(clamped) % 60
         return String(format: "%d:%02d", minutes, seconds)
     }
 

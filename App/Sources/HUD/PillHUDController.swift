@@ -120,20 +120,61 @@ final class PillHUDController {
         )
     }
 
-    /// Bottom-center of the screen hosting the FOCUSED window — where the text
-    /// will actually land. Mouse position is only a fallback: keyboard-first
-    /// users routinely dictate on one display with the pointer parked on
-    /// another (production pass 2). Doesn't jump mid-session (spec §1.1).
+    /// Positions the pill according to `SettingsStore().pillPlacement`:
+    /// - `.bottomCenter` / `.topCenter`: anchored to the screen hosting the focused window.
+    /// - `.nearMousePointer`: anchored near `NSEvent.mouseLocation` (mouse pointer, not text caret)
+    ///   and clamped safely inside that screen's `visibleFrame`.
+    /// Called at session start or when the placement setting changes — never jumps mid-session.
     private func reposition() {
-        let screen = Self.screenOfFocusedWindow()
+        let placement = SettingsStore().pillPlacement
+        let margin: CGFloat = 8
+
+        switch placement {
+        case .bottomCenter:
+            guard let screen = focusedOrFallbackScreen() else { return }
+            let frame = screen.visibleFrame
+            panel.setFrameOrigin(NSPoint(
+                x: frame.midX - panel.frame.width / 2,
+                y: frame.minY + 16
+            ))
+
+        case .topCenter:
+            guard let screen = focusedOrFallbackScreen() else { return }
+            let frame = screen.visibleFrame
+            // PillRootView anchors the pill near the bottom of the 96pt panel,
+            // so offsetting from frame.maxY keeps the visible pill ~12pt below the menu bar.
+            let targetY = min(frame.maxY - panel.frame.height + 24, frame.maxY - 64)
+            let clampedY = max(frame.minY + margin, targetY)
+            panel.setFrameOrigin(NSPoint(
+                x: frame.midX - panel.frame.width / 2,
+                y: clampedY
+            ))
+
+        case .nearMousePointer:
+            let mouse = NSEvent.mouseLocation
+            let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) })
+                ?? focusedOrFallbackScreen()
+            guard let screen else { return }
+            let frame = screen.visibleFrame
+            let minX = frame.minX + margin
+            let maxX = max(minX, frame.maxX - panel.frame.width - margin)
+            let x = min(maxX, max(minX, mouse.x - panel.frame.width / 2))
+
+            // Prefer just below the mouse pointer; flip above if too close to the bottom edge.
+            let belowY = mouse.y - 62
+            let aboveY = mouse.y + 16
+            let preferredY = (belowY >= frame.minY + margin) ? belowY : aboveY
+            let minY = frame.minY + margin
+            let maxY = max(minY, frame.maxY - panel.frame.height - margin)
+            let y = min(maxY, max(minY, preferredY))
+            panel.setFrameOrigin(NSPoint(x: x, y: y))
+        }
+    }
+
+    private func focusedOrFallbackScreen() -> NSScreen? {
+        Self.screenOfFocusedWindow()
             ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
             ?? NSScreen.main
-        guard let screen else { return }
-        let frame = screen.visibleFrame
-        panel.setFrameOrigin(NSPoint(
-            x: frame.midX - panel.frame.width / 2,
-            y: frame.minY + 16
-        ))
     }
 
     /// Screen hosting the frontmost app's front window, via the window list —

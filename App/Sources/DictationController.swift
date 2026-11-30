@@ -28,6 +28,7 @@ final class DictationController {
     private let engine = EventTapEngine(key: .fn)
     private let hud = PillHUDController()
     private let earcons = EarconPlayer()
+    private let audioDucker = AudioOutputDucker()
     private let transcriptionService: GeminiTranscriptionService
     private let historyStore: HistoryStore?
     private var recoveryScanner: RecoveryScanner?
@@ -98,10 +99,12 @@ final class DictationController {
                 customVocabulary: dictionary.vocabulary()
             )
         )
+        let appName = NSWorkspace.shared.frontmostApplication?.localizedName
         return LiveTranscriber(
             session: session,
             modelID: "gemini-3.5-transcribe-live",
-            replacementRules: { DictionaryStore().replacementRules() }
+            replacementRules: { DictionaryStore().replacementRules() },
+            snippetContextProvider: { SnippetTemplateEngine.Context.live(appName: appName) }
         )
     }
 
@@ -146,6 +149,7 @@ final class DictationController {
         for token in workspaceTokens {
             NSWorkspace.shared.notificationCenter.removeObserver(token)
         }
+        audioDucker.restore()
         if let previousUID = previousSystemDeviceUID {
             if SettingsStore().restoreMicAfterDictation {
                 AudioInputDevices.setDefault(uid: previousUID)
@@ -194,6 +198,17 @@ final class DictationController {
         engine.onIntent = { intent in
             continuation.yield(intent)
         }
+        engine.onGlobalAction = { [weak self] action in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch action {
+                case .pasteLast:
+                    self.pasteLastTranscript()
+                case .cycleMode:
+                    self.cycleWritingMode()
+                }
+            }
+        }
         Task { @MainActor [weak self] in
             for await intent in intentStream {
                 guard let self else { break }
@@ -205,6 +220,7 @@ final class DictationController {
                     // Refused begin (secure field / busy): the grammar armed a
                     // phantom session — snap it back or a Space-lock on it
                     // strands .locked and eats the next dictation.
+                    self.audioDucker.restore()
                     self.restoreMicrophoneAfterDictationIfNeeded()
                     self.engine.resetGrammar()
                 }
@@ -298,6 +314,7 @@ final class DictationController {
                     Log.session.info("system sleeping — finalizing active dictation immediately")
                     self.coordinator.finalizeForSleep()
                 }
+                self.audioDucker.restore()
             }
         })
 
@@ -398,7 +415,7 @@ final class DictationController {
                 onStatusChange?("Add your Gemini API key in Settings → Advanced")
                 onStatusItemState?(.attention)
             } else {
-                onStatusChange?("Ready — hold \(SettingsStore().hotkeyKey.displayName) to dictate")
+                onStatusChange?("Ready — hold \(SettingsStore().dictationTrigger.displayName) to dictate")
                 // Clear a lingering attention icon (auth failure, missing key).
                 onStatusItemState?(.idle)
                 warmEngines.prewarmNext()
@@ -471,7 +488,11 @@ final class DictationController {
 
     func applyHotkeySettings() {
         let settings = SettingsStore()
-        engine.setKey(settings.hotkeyKey)
+        engine.setDictationTrigger(settings.dictationTrigger)
+        engine.setGlobalShortcuts(
+            pasteLast: settings.pasteLastShortcut,
+            cycleMode: settings.cycleModeShortcut
+        )
         engine.setDoubleTapLockEnabled(settings.doubleTapLockEnabled)
     }
 
@@ -483,12 +504,14 @@ final class DictationController {
             if hud.model.state == .idleDot || hud.model.state == .hidden {
                 setPill(.idleDot)
             }
-        case "hotkeyKey", "doubleTapLock":
+        case "pillPlacement":
+            hud.repositionToActiveScreen()
+        case "hotkeyKey", "dictationChord", "pasteLastShortcut", "cycleModeShortcut", "doubleTapLock":
             applyHotkeySettings()
             // The menu-bar status line names the key — keep it truthful, but
             // never overwrite an attention message ("Grant Accessibility…").
             if engineActive, KeychainStore.loadAPIKey() != nil {
-                onStatusChange?("Ready — hold \(SettingsStore().hotkeyKey.displayName) to dictate")
+                onStatusChange?("Ready — hold \(SettingsStore().dictationTrigger.displayName) to dictate")
             }
         case SettingsStore.micPriorityListKey, "preferredInputDeviceUID":
             let settings = SettingsStore()
@@ -585,6 +608,43 @@ final class DictationController {
 
     func openDictionary() {
         openMainWindow(section: .dictionary)
+    }
+
+    func openModes() {
+        openMainWindow(section: .modes)
+    }
+
+    /// Selects a writing mode by ID, mode name, or `"auto"` (`sayo://mode/<id>`).
+    func selectWritingMode(identifier: String) {
+        let cleaned = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned.caseInsensitiveCompare("auto") == .orderedSame || cleaned == WritingMode.autoID {
+            SettingsStore().setActiveModeID(nil)
+            showNotice("Mode: Auto (match app)", for: 2.0, sound: nil)
+            return
+        }
+        let allModes = ModeStore().modes()
+        let match = allModes.first { $0.id == cleaned }
+            ?? allModes.first { $0.id.caseInsensitiveCompare(cleaned) == .orderedSame }
+            ?? allModes.first { $0.name.caseInsensitiveCompare(cleaned) == .orderedSame }
+        guard let match else {
+            showNotice("Unknown writing mode: \(cleaned)", for: 2.5, sound: nil)
+            return
+        }
+        SettingsStore().setActiveModeID(match.id)
+        showNotice("Mode: \(match.name)", for: 2.0, sound: nil)
+    }
+
+    /// Cycles through `[Auto] + pinned modes` and announces the active mode in the HUD pill.
+    func cycleWritingMode() {
+        let settings = SettingsStore()
+        let modeStore = ModeStore()
+        let nextID = modeStore.nextCycleModeID(after: settings.activeModeID)
+        settings.setActiveModeID(nextID)
+        if let nextID, let mode = modeStore.mode(forID: nextID) {
+            showNotice("Mode: \(mode.name)", for: 2.0, sound: nil)
+        } else {
+            showNotice("Mode: Auto (match app)", for: 2.0, sound: nil)
+        }
     }
 
     /// jot://onboarding — re-run setup on demand (also drives headless UI checks).
@@ -690,6 +750,7 @@ final class DictationController {
             Log.session.info("terminating — finalizing active dictation")
             coordinator.finalizeForSleep()
         }
+        audioDucker.restore()
         restoreMicrophoneAfterDictationIfNeeded()
     }
 
@@ -831,6 +892,10 @@ final class DictationController {
             correctionDeferral = nil
             correctionHoldUntil = .distantPast
             sessionStartedAt = Date()
+            let settings = SettingsStore()
+            if settings.duckAudioWhileDictating {
+                audioDucker.duck(targetLevel: settings.audioDuckingLevel)
+            }
             // Hands-free starts straight into a locked session — play the lock
             // earcon once instead of firing .start followed immediately by .lock.
             earcons.play(pendingHandsFreeEarcon ? .lock : .start)
@@ -848,6 +913,7 @@ final class DictationController {
             onStatusItemState?(.listening)
 
         case .finalizing:
+            audioDucker.restore()
             earcons.play(.stop)
             stopElapsedTimer()
             setPill(.processing)
@@ -860,6 +926,7 @@ final class DictationController {
 
         case .done(let outcome):
             pendingHandsFreeEarcon = false
+            audioDucker.restore()
             restoreMicrophoneAfterDictationIfNeeded()
             clearSlowTimer()
             onStatusItemState?(.idle)
@@ -882,6 +949,7 @@ final class DictationController {
 
         case .cancelled:
             pendingHandsFreeEarcon = false
+            audioDucker.restore()
             restoreMicrophoneAfterDictationIfNeeded()
             clearSlowTimer()
             stopElapsedTimer()
@@ -895,6 +963,7 @@ final class DictationController {
 
         case .failed(let failure):
             pendingHandsFreeEarcon = false
+            audioDucker.restore()
             restoreMicrophoneAfterDictationIfNeeded()
             clearSlowTimer()
             stopElapsedTimer()

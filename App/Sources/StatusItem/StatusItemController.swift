@@ -31,6 +31,7 @@ final class StatusItemController: NSObject {
     private let statusItem: NSStatusItem
     private let onOpenHistory: () -> Void
     private let onPasteLast: () -> Void
+    private let onOpenModes: () -> Void
     private let onOpenSettings: () -> Void
     private let onStartHandsFree: () -> Void
     private let onStopHandsFree: () -> Void
@@ -45,6 +46,7 @@ final class StatusItemController: NSObject {
     init(
         onOpenHistory: @escaping () -> Void,
         onPasteLast: @escaping () -> Void,
+        onOpenModes: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
         onStartHandsFree: @escaping () -> Void,
         onStopHandsFree: @escaping () -> Void,
@@ -55,6 +57,7 @@ final class StatusItemController: NSObject {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         self.onOpenHistory = onOpenHistory
         self.onPasteLast = onPasteLast
+        self.onOpenModes = onOpenModes
         self.onOpenSettings = onOpenSettings
         self.onStartHandsFree = onStartHandsFree
         self.onStopHandsFree = onStopHandsFree
@@ -233,6 +236,12 @@ final class StatusItemController: NSObject {
 
         menu.addItem(.separator())
 
+        let modeItem = NSMenuItem(title: "Writing Mode", action: nil, keyEquivalent: "")
+        let modeMenu = NSMenu(title: "Writing Mode")
+        modeMenu.delegate = self
+        modeItem.submenu = modeMenu
+        menu.addItem(modeItem)
+
         // Which mic Sayo hears through — moves the SYSTEM default input, exactly
         // like Control Center, so AirPods vs built-in is one click (dogfood).
         let micItem = NSMenuItem(title: "Microphone", action: nil, keyEquivalent: "")
@@ -289,6 +298,19 @@ final class StatusItemController: NSObject {
         }
     }
 
+    @objc private func openModes() {
+        onOpenModes()
+    }
+
+    @objc private func selectAutoMode() {
+        SettingsStore().setActiveModeID(nil)
+    }
+
+    @objc private func selectWritingMode(_ sender: NSMenuItem) {
+        guard let modeID = sender.representedObject as? String else { return }
+        SettingsStore().setActiveModeID(modeID)
+    }
+
     @objc private func selectSystemDefaultMic() {
         SettingsStore().promoteMicrophoneToTop(uid: nil, connectedDevices: AudioInputDevices.list())
     }
@@ -303,14 +325,23 @@ final class StatusItemController: NSObject {
 }
 
 extension StatusItemController: NSMenuDelegate {
-    /// Validate dynamic main-menu items and rebuild the Microphone submenu each open.
+    /// Validate dynamic main-menu items and rebuild Writing Mode and Microphone submenus each open.
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === statusItem.menu {
             refreshStatusLineTitle()
             let recording = isRecordingProvider()
             handsFreeItem?.title = recording ? "Stop Dictation" : "Start Hands-Free Dictation"
             handsFreeItem?.isEnabled = recording || state != .processing
+            if let shortcut = SettingsStore().pasteLastShortcut {
+                pasteLastItem?.title = "Paste Last Transcript (\(shortcut.displayName))"
+            } else {
+                pasteLastItem?.title = "Paste Last Transcript"
+            }
             pasteLastItem?.isEnabled = canPasteLastProvider()
+            return
+        }
+        if menu.title == "Writing Mode" {
+            rebuildWritingModeMenu(menu)
             return
         }
         guard menu.title == "Microphone" else { return }
@@ -354,5 +385,40 @@ extension StatusItemController: NSMenuDelegate {
         )
         note.isEnabled = false
         menu.addItem(note)
+    }
+
+    private func rebuildWritingModeMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let activeModeID = SettingsStore().activeModeID
+        let modes = ModeStore().modes()
+
+        let autoItem = NSMenuItem(
+            title: "Auto (Match active app)",
+            action: #selector(selectAutoMode),
+            keyEquivalent: ""
+        )
+        autoItem.target = self
+        autoItem.state = (activeModeID == nil) ? .on : .off
+        menu.addItem(autoItem)
+
+        menu.addItem(.separator())
+
+        for mode in modes {
+            let item = NSMenuItem(
+                title: mode.name,
+                action: #selector(selectWritingMode(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = mode.id
+            item.state = (activeModeID == mode.id) ? .on : .off
+            menu.addItem(item)
+        }
+
+        menu.addItem(.separator())
+
+        let manage = NSMenuItem(title: "Manage Modes…", action: #selector(openModes), keyEquivalent: "")
+        manage.target = self
+        menu.addItem(manage)
     }
 }

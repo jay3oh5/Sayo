@@ -69,6 +69,14 @@ public enum ReplacementEngine {
     }
 
     public static func apply(_ rules: [Rule], to text: String) -> String {
+        apply(rules, to: text, snippetContext: nil)
+    }
+
+    public static func apply(
+        _ rules: [Rule],
+        to text: String,
+        snippetContext: SnippetTemplateEngine.Context?
+    ) -> String {
         guard !rules.isEmpty else { return text }
         var result = text
         // Longest wrong-form first so "gemini api" wins over "gemini".
@@ -79,7 +87,16 @@ public enum ReplacementEngine {
                 guard let range = Range(match.range, in: result) else { continue }
                 let original = String(result[range])
 
-                let replacement = rule.isSnippet ? rule.right : propagateCase(from: original, to: rule.right, wrong: rule.wrong)
+                let replacement: String
+                if rule.isSnippet {
+                    if let snippetContext {
+                        replacement = SnippetTemplateEngine.expand(rule.right, context: snippetContext)
+                    } else {
+                        replacement = rule.right
+                    }
+                } else {
+                    replacement = propagateCase(from: original, to: rule.right, wrong: rule.wrong)
+                }
                 result.replaceSubrange(range, with: replacement)
             }
         }

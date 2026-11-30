@@ -85,6 +85,46 @@ public struct DictionaryStore: Sendable {
         return true
     }
 
+    @discardableResult
+    public func update(id: UUID, term: String, misspelling: String?, isSnippet: Bool) -> Bool {
+        let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMisspelling = misspelling?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedMisspelling = (cleanMisspelling?.isEmpty == false) ? cleanMisspelling : nil
+
+        if !isSnippet {
+            guard (1...60).contains(trimmed.count) else { return false }
+        } else {
+            guard !trimmed.isEmpty, let trigger = normalizedMisspelling, !trigger.isEmpty else { return false }
+        }
+
+        var current = entries()
+        guard let index = current.firstIndex(where: { $0.id == id }) else { return false }
+
+        let conflict: Bool
+        if isSnippet {
+            let trigger = normalizedMisspelling?.lowercased() ?? ""
+            conflict = current.contains {
+                $0.id != id
+                    && $0.isSnippet == true
+                    && ($0.misspelling?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "") == trigger
+            }
+        } else {
+            let lowered = trimmed.lowercased()
+            conflict = current.contains {
+                $0.id != id
+                    && $0.isSnippet != true
+                    && $0.term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lowered
+            }
+        }
+        guard !conflict else { return false }
+
+        current[index].term = trimmed
+        current[index].misspelling = normalizedMisspelling
+        current[index].isSnippet = isSnippet ? true : nil
+        save(current)
+        return true
+    }
+
     public func remove(id: UUID) {
         save(entries().filter { $0.id != id })
     }

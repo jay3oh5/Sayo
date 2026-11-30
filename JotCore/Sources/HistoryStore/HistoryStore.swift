@@ -63,6 +63,21 @@ public extension Notification.Name {
     static let gtHistoryDidChange = Notification.Name("com.ammaar.jot.history-changed")
 }
 
+/// Filter buckets for the History pane.
+public enum HistoryStatusFilter: String, CaseIterable, Sendable {
+    case all
+    case completed
+    case needsAttention
+
+    public var displayName: String {
+        switch self {
+        case .all: return "All"
+        case .completed: return "Completed"
+        case .needsAttention: return "Needs Attention"
+        }
+    }
+}
+
 public final class HistoryStore: @unchecked Sendable {
     let queue: DatabaseQueue
 
@@ -160,6 +175,34 @@ public final class HistoryStore: @unchecked Sendable {
         }
     }
 
+    /// Updates a transcript inline — writes to `meta.json` on disk FIRST so the
+    /// session folder stays the source of truth across reindexes and DB recovery.
+    @discardableResult
+    public func updateTranscript(id: String, cleanedTranscript: String) -> Bool {
+        let trimmed = cleanedTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        do {
+            guard var record = try queue.read({ db in
+                try DictationRecord.fetchOne(db, key: id)
+            }) else {
+                return false
+            }
+            if var meta = SessionMeta.read(from: record.folderURL) {
+                meta.cleanedTranscript = trimmed
+                meta.write(to: record.folderURL)
+            }
+            record.cleanedTranscript = trimmed
+            try queue.write { db in
+                try record.save(db)
+            }
+            Self.notifyChanged()
+            return true
+        } catch {
+            Log.history.error("HistoryStore: updateTranscript failed: \(error)")
+            return false
+        }
+    }
+
     public func delete(id: String, removeFolder: Bool) {
         do {
             let record = try queue.write { db -> DictationRecord? in
@@ -232,7 +275,31 @@ public final class HistoryStore: @unchecked Sendable {
 
     // MARK: - Reads
 
-    public func records(matching query: String? = nil, limit: Int = 500) -> [DictationRecord] {
+    public func distinctAppNames() -> [String] {
+        let visible = """
+            (rawTranscript IS NOT NULL OR cleanedTranscript IS NOT NULL
+             OR status IN ('failed','queuedForRetry')
+             OR (status = 'cancelled' AND durationSeconds >= 10))
+            AND status != 'silent'
+            """
+        return (try? queue.read { db in
+            try String.fetchAll(
+                db,
+                sql: """
+                    SELECT DISTINCT targetAppName FROM dictation
+                    WHERE targetAppName IS NOT NULL AND TRIM(targetAppName) != '' AND \(visible)
+                    ORDER BY targetAppName COLLATE NOCASE ASC
+                    """
+            )
+        }) ?? []
+    }
+
+    public func records(
+        matching query: String? = nil,
+        appName: String? = nil,
+        statusFilter: HistoryStatusFilter = .all,
+        limit: Int = 500
+    ) -> [DictationRecord] {
         // History is a library of words + things needing attention — never an
         // event log. Visible: anything with a transcript; retryable failures and
         // offline-queued items; long cancelled recordings (recoverable). Silent
@@ -248,23 +315,38 @@ public final class HistoryStore: @unchecked Sendable {
              OR (status = 'cancelled' AND durationSeconds >= 10))
             AND status != 'silent'
             """
+        var clauses: [String] = [visible]
+        var args: [DatabaseValueConvertible] = []
+
+        if let query, !query.trimmingCharacters(in: .whitespaces).isEmpty {
+            // Escape LIKE wildcards so "100%" finds "100%" (audit L28).
+            let escaped = query
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "%", with: "\\%")
+                .replacingOccurrences(of: "_", with: "\\_")
+            let pattern = "%\(escaped)%"
+            clauses.append("(rawTranscript LIKE ? ESCAPE '\\' OR cleanedTranscript LIKE ? ESCAPE '\\' OR targetAppName LIKE ? ESCAPE '\\')")
+            args.append(contentsOf: [pattern, pattern, pattern])
+        }
+
+        if let appName, !appName.trimmingCharacters(in: .whitespaces).isEmpty {
+            clauses.append("targetAppName = ?")
+            args.append(appName)
+        }
+
+        switch statusFilter {
+        case .all:
+            break
+        case .completed:
+            clauses.append("((cleanedTranscript IS NOT NULL AND TRIM(cleanedTranscript) != '') OR (rawTranscript IS NOT NULL AND TRIM(rawTranscript) != '')) AND status NOT IN ('failed','queuedForRetry')")
+        case .needsAttention:
+            clauses.append("(((cleanedTranscript IS NULL OR TRIM(cleanedTranscript) = '') AND (rawTranscript IS NULL OR TRIM(rawTranscript) = '')) OR status IN ('failed','queuedForRetry'))")
+        }
+
+        let sql = clauses.joined(separator: " AND ")
         return (try? queue.read { db in
-            if let query, !query.trimmingCharacters(in: .whitespaces).isEmpty {
-                // Escape LIKE wildcards so "100%" finds "100%" (audit L28).
-                let escaped = query
-                    .replacingOccurrences(of: "\\", with: "\\\\")
-                    .replacingOccurrences(of: "%", with: "\\%")
-                    .replacingOccurrences(of: "_", with: "\\_")
-                let pattern = "%\(escaped)%"
-                return try DictationRecord
-                    .filter(sql: "(rawTranscript LIKE ? ESCAPE '\\' OR cleanedTranscript LIKE ? ESCAPE '\\' OR targetAppName LIKE ? ESCAPE '\\') AND \(visible)",
-                            arguments: [pattern, pattern, pattern])
-                    .order(sql: "startedAt DESC")
-                    .limit(limit)
-                    .fetchAll(db)
-            }
-            return try DictationRecord
-                .filter(sql: visible)
+            try DictationRecord
+                .filter(sql: sql, arguments: StatementArguments(args))
                 .order(sql: "startedAt DESC")
                 .limit(limit)
                 .fetchAll(db)

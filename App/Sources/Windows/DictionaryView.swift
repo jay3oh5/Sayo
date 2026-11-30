@@ -32,8 +32,15 @@ struct DictionaryView: View {
     /// a broken button.
     @State private var feedback: String?
     @State private var feedbackTask: Task<Void, Never>?
+    @State private var editorTarget: EditorTarget?
     @Environment(\.colorScheme) private var scheme
     private var grad: CGFloat { scheme == .dark ? 25 : 0 }
+
+    private struct EditorTarget: Identifiable {
+        let id = UUID()
+        let entry: DictionaryEntry?
+        let isSnippet: Bool
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -55,17 +62,51 @@ struct DictionaryView: View {
             feedbackTask?.cancel()
             feedbackTask = nil
         }
+        .sheet(item: $editorTarget) { target in
+            DictionaryEntryEditorSheet(
+                existing: target.entry,
+                initialIsSnippet: target.isSnippet,
+                onSave: { term, misspelling, isSnippet in
+                    let ok: Bool
+                    if let existing = target.entry {
+                        ok = store.update(id: existing.id, term: term, misspelling: misspelling, isSnippet: isSnippet)
+                    } else {
+                        ok = store.add(term: term, misspelling: misspelling, isSnippet: isSnippet)
+                    }
+                    if ok {
+                        reload()
+                        showFeedback(target.entry == nil ? (isSnippet ? "Snippet added" : "Word added") : "Changes saved")
+                    }
+                    return ok
+                }
+            )
+        }
     }
 
     private var addRow: some View {
         VStack(alignment: .leading, spacing: JotUI.Spacing.s) {
-            Picker("Mode", selection: $isSnippetMode) {
-                Text("Words").tag(false)
-                Text("Snippets").tag(true)
+            HStack {
+                Picker("Mode", selection: $isSnippetMode) {
+                    Text("Words").tag(false)
+                    Text("Snippets").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 200)
+
+                Spacer()
+
+                if isSnippetMode {
+                    Button {
+                        editorTarget = EditorTarget(entry: nil, isSnippet: true)
+                    } label: {
+                        Label("Multi-line Snippet…", systemImage: "text.badge.plus")
+                            .font(JotUI.TypeScale.labelSmall(grad: grad))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: 200)
 
             HStack(spacing: JotUI.Spacing.xs) {
                 if isSnippetMode {
@@ -73,7 +114,7 @@ struct DictionaryView: View {
                         .textFieldStyle(.plain)
                         .font(JotUI.TypeScale.body(grad: grad))
                         .onSubmit(add)
-                    TextField("Expands to…", text: $newTerm)
+                    TextField("Expands to… (supports {{date}}, {{clipboard}})", text: $newTerm)
                         .textFieldStyle(.plain)
                         .font(JotUI.TypeScale.body(grad: grad))
                         .onSubmit(add)
@@ -88,7 +129,7 @@ struct DictionaryView: View {
                         .foregroundStyle(JotUI.Colors.onSurfaceVariant)
                         .onSubmit(add)
                 }
-                
+
                 Button(action: add) {
                     Image(systemName: "plus.circle.fill")
                         .foregroundStyle(addIsDisabled ? JotUI.Colors.onSurfaceVariant : JotUI.Colors.primary)
@@ -199,6 +240,7 @@ struct DictionaryView: View {
                         Text(entry.term)
                             .font(JotUI.TypeScale.body(grad: grad))
                             .foregroundStyle(JotUI.Colors.onSurface)
+                            .lineLimit(3)
                     } else {
                         Text(entry.term)
                             .font(JotUI.TypeScale.body(grad: grad))
@@ -210,7 +252,22 @@ struct DictionaryView: View {
                         }
                     }
                 }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    editorTarget = EditorTarget(entry: entry, isSnippet: entry.isSnippet == true)
+                }
                 Spacer()
+                Button {
+                    editorTarget = EditorTarget(entry: entry, isSnippet: entry.isSnippet == true)
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 11))
+                        .foregroundStyle(JotUI.Colors.onSurfaceVariant)
+                }
+                .buttonStyle(.plain)
+                .help(entry.isSnippet == true ? "Edit snippet" : "Edit word")
+                .accessibilityLabel(entry.isSnippet == true ? "Edit snippet" : "Edit word")
+
                 Button {
                     store.remove(id: entry.id)
                     reload()
@@ -224,6 +281,20 @@ struct DictionaryView: View {
                 .accessibilityLabel(entry.isSnippet == true ? "Remove snippet" : "Remove word")
             }
             .padding(.vertical, 2)
+            .contextMenu {
+                Button("Edit…") {
+                    editorTarget = EditorTarget(entry: entry, isSnippet: entry.isSnippet == true)
+                }
+                Button(entry.starred ? "Unstar" : "Star") {
+                    store.toggleStar(id: entry.id)
+                    reload()
+                }
+                Divider()
+                Button("Delete", role: .destructive) {
+                    store.remove(id: entry.id)
+                    reload()
+                }
+            }
         }
         .listStyle(.inset)
         .scrollContentBackground(.hidden)
@@ -319,5 +390,135 @@ struct DictionaryView: View {
             Log.ui.error("Dictionary export failed: \(error)")
             showFeedback("Export failed — couldn't write the file")
         }
+    }
+}
+
+// MARK: - In-Place Entry & Multi-Line Snippet Editor
+
+private struct DictionaryEntryEditorSheet: View {
+    let existing: DictionaryEntry?
+    let onSave: (_ term: String, _ misspelling: String?, _ isSnippet: Bool) -> Bool
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var isSnippet: Bool
+    @State private var term: String
+    @State private var misspelling: String
+    @State private var errorMessage: String?
+
+    init(
+        existing: DictionaryEntry?,
+        initialIsSnippet: Bool,
+        onSave: @escaping (_ term: String, _ misspelling: String?, _ isSnippet: Bool) -> Bool
+    ) {
+        self.existing = existing
+        self.onSave = onSave
+        _isSnippet = State(initialValue: existing?.isSnippet ?? initialIsSnippet)
+        _term = State(initialValue: existing?.term ?? "")
+        _misspelling = State(initialValue: existing?.misspelling ?? "")
+    }
+
+    private var canSave: Bool {
+        let trimmedTerm = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedMisspelling = misspelling.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isSnippet {
+            return !trimmedTerm.isEmpty && !trimmedMisspelling.isEmpty
+        }
+        return !trimmedTerm.isEmpty && trimmedTerm.count <= 60
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: JotUI.Spacing.m) {
+            Text(existing == nil ? (isSnippet ? "New Snippet" : "New Dictionary Word") : (isSnippet ? "Edit Snippet" : "Edit Dictionary Word"))
+                .font(JotUI.TypeScale.title())
+
+            if isSnippet {
+                VStack(alignment: .leading, spacing: JotUI.Spacing.xs) {
+                    Text("Spoken trigger phrase")
+                        .font(JotUI.TypeScale.labelSmall())
+                        .foregroundStyle(.secondary)
+                    TextField("e.g., my signature", text: $misspelling)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                VStack(alignment: .leading, spacing: JotUI.Spacing.xs) {
+                    Text("Expands to (multi-line supported)")
+                        .font(JotUI.TypeScale.labelSmall())
+                        .foregroundStyle(.secondary)
+                    TextEditor(text: $term)
+                        .font(JotUI.TypeScale.body())
+                        .frame(height: 130)
+                        .padding(4)
+                        .background(RoundedRectangle(cornerRadius: JotUI.Radius.small).fill(JotUI.Colors.surfaceContainer))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: JotUI.Radius.small)
+                                .strokeBorder(JotUI.Colors.outlineVariant, lineWidth: 1)
+                        )
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Insert dynamic placeholder (evaluated locally)")
+                        .font(JotUI.TypeScale.labelSmall())
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        ForEach(SnippetTemplateEngine.supportedVariables, id: \.token) { variable in
+                            Button(variable.token) {
+                                term += variable.token
+                            }
+                            .font(JotUI.TypeScale.code)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("Insert \(variable.label)")
+                        }
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: JotUI.Spacing.xs) {
+                    Text("Correct spelling (max 60 characters)")
+                        .font(JotUI.TypeScale.labelSmall())
+                        .foregroundStyle(.secondary)
+                    TextField("e.g., Kubernetes", text: $term)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                VStack(alignment: .leading, spacing: JotUI.Spacing.xs) {
+                    Text("Gemini hears it as… (optional)")
+                        .font(JotUI.TypeScale.labelSmall())
+                        .foregroundStyle(.secondary)
+                    TextField("e.g., cooper netties", text: $misspelling)
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(JotUI.TypeScale.labelSmall())
+                    .foregroundStyle(JotUI.Colors.error)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    let cleanMisspelling = misspelling.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let saved = onSave(
+                        term,
+                        cleanMisspelling.isEmpty ? nil : cleanMisspelling,
+                        isSnippet
+                    )
+                    if saved {
+                        dismiss()
+                    } else {
+                        errorMessage = isSnippet
+                            ? "That trigger phrase is already in use or empty."
+                            : "That word already exists or exceeds 60 characters."
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canSave)
+            }
+        }
+        .padding(JotUI.Spacing.l)
+        .frame(width: 480)
     }
 }

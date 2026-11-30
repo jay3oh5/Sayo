@@ -44,12 +44,15 @@ public final class EventTapEngine {
     /// Called with each intent, on an arbitrary internal thread — the owner hops
     /// to the main actor.
     public var onIntent: ((HotkeyIntent) -> Void)?
+    /// Called when a configured global action shortcut (Paste Last, Cycle Mode) fires.
+    public var onGlobalAction: ((GlobalShortcutAction) -> Void)?
     /// Called when the tap had to be revived (telemetry for the #1 field failure).
     public var onTapRevived: (() -> Void)?
 
-    private var key: HotkeyKey
+    private var trigger: DictationTrigger
     private let lock = NSLock()
     private var processor = HotkeyProcessor()
+    private var chordTracker = ChordSuppressionTracker()
     private var keyIsDown = false
     /// Set by the app while a session is in flight beyond the grammar's view
     /// (transcribing/inserting, or UI-started hands-free) so Esc still cancels
@@ -64,7 +67,7 @@ public final class EventTapEngine {
     private var healthTimer: DispatchSourceTimer?
 
     public init(key: HotkeyKey = .fn) {
-        self.key = key
+        self.trigger = .bareModifier(key)
     }
 
     deinit {
@@ -72,15 +75,31 @@ public final class EventTapEngine {
     }
 
     public func setKey(_ newKey: HotkeyKey) {
+        setDictationTrigger(.bareModifier(newKey))
+    }
+
+    public func setDictationTrigger(_ newTrigger: DictationTrigger) {
         lock.lock()
-        // Same key ⇒ keep keyIsDown: resetting the edge detector while the user
-        // is physically holding the key would swallow the coming key-up and
-        // strand the session (reachable via any settings write re-applying
-        // hotkey config mid-hold).
-        if key != newKey {
-            key = newKey
+        // Same trigger ⇒ keep keyIsDown / chord state so mid-hold settings
+        // notifications never swallow a coming key-up.
+        if trigger != newTrigger {
+            trigger = newTrigger
             keyIsDown = false
+            switch newTrigger {
+            case .bareModifier:
+                chordTracker.dictationChord = nil
+            case .chord(let shortcut):
+                chordTracker.dictationChord = shortcut
+            }
+            chordTracker.reset()
         }
+        lock.unlock()
+    }
+
+    public func setGlobalShortcuts(pasteLast: GlobalShortcut?, cycleMode: GlobalShortcut?) {
+        lock.lock()
+        chordTracker.pasteLastShortcut = pasteLast
+        chordTracker.cycleModeShortcut = cycleMode
         lock.unlock()
     }
 
@@ -183,7 +202,9 @@ public final class EventTapEngine {
 
     private func threadMain(ready: DispatchSemaphore) {
         let mask: CGEventMask =
-            (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
+            (1 << CGEventType.flagsChanged.rawValue)
+            | (1 << CGEventType.keyDown.rawValue)
+            | (1 << CGEventType.keyUp.rawValue)
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
@@ -216,11 +237,11 @@ public final class EventTapEngine {
         tapPort = tap
         runLoop = currentLoop
         _state = .running
-        let currentKey = key.rawValue
+        let currentTrigger = trigger.displayName
         lock.unlock()
         ready.signal()
 
-        Log.hotkey.info("EventTapEngine: tap running (key=\(currentKey, privacy: .public))")
+        Log.hotkey.info("EventTapEngine: tap running (trigger=\(currentTrigger, privacy: .public))")
         CFRunLoopRun()
         CGEvent.tapEnable(tap: tap, enable: false)
         CFMachPortInvalidate(tap)
@@ -249,21 +270,35 @@ public final class EventTapEngine {
         switch type {
         case .flagsChanged:
             lock.lock()
-            let configured = key
-            guard keyCode == configured.keyCode else {
+            let currentTrigger = trigger
+            switch currentTrigger {
+            case .bareModifier(let configured):
+                guard keyCode == configured.keyCode else {
+                    lock.unlock()
+                    return Unmanaged.passUnretained(event)
+                }
+                let isDown = configured.isDown(in: event.flags)
+                guard isDown != keyIsDown else {
+                    lock.unlock()
+                    return Unmanaged.passUnretained(event)
+                }
+                keyIsDown = isDown
+                let fx = processor.handle(isDown ? .hotkeyDown : .hotkeyUp, at: now)
+                lock.unlock()
+                apply(fx)
+                return nil // consume: this key is ours
+
+            case .chord:
+                let decision = chordTracker.handleFlagsChanged(flags: event.flags)
+                if decision == .dictationChordUp {
+                    let fx = processor.handle(.hotkeyUp, at: now)
+                    lock.unlock()
+                    apply(fx)
+                    return Unmanaged.passUnretained(event)
+                }
                 lock.unlock()
                 return Unmanaged.passUnretained(event)
             }
-            let isDown = configured.isDown(in: event.flags)
-            guard isDown != keyIsDown else {
-                lock.unlock()
-                return Unmanaged.passUnretained(event)
-            }
-            keyIsDown = isDown
-            let fx = processor.handle(isDown ? .hotkeyDown : .hotkeyUp, at: now)
-            lock.unlock()
-            apply(fx)
-            return nil // consume: this key is ours
 
         case .keyDown:
             // Our own synthetic events (the InsertionEngine's ⌘V) are tagged with a
@@ -271,16 +306,49 @@ public final class EventTapEngine {
             guard event.getIntegerValueField(.eventSourceUserData) != SyntheticEventTag.magic else {
                 return Unmanaged.passUnretained(event)
             }
+            let isAutorepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+
+            lock.lock()
+            // Custom dictation chords and global action shortcuts are matched first
+            // and consumed (including autorepeats) so they never leak characters
+            // (e.g., non-breaking space on ⌥Space) into the focused application.
+            let chordDecision = chordTracker.handleKeyDown(
+                keyCode: keyCode,
+                flags: event.flags,
+                isAutorepeat: isAutorepeat
+            )
+            switch chordDecision {
+            case .consumeOnly:
+                lock.unlock()
+                return nil
+            case .dictationChordDown:
+                let fx = processor.handle(.hotkeyDown, at: now)
+                lock.unlock()
+                apply(fx)
+                return nil
+            case .triggerAction(let action):
+                lock.unlock()
+                onGlobalAction?(action)
+                return nil
+            case .dictationChordUp:
+                let fx = processor.handle(.hotkeyUp, at: now)
+                lock.unlock()
+                apply(fx)
+                return nil
+            case .passThrough:
+                break
+            }
+
             // Autorepeats are echoes, not intent: a key held down before the
             // session started must not abort it, and repeated Space/Esc must not
             // re-fire gestures (audit #14).
-            guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else {
+            guard !isAutorepeat else {
+                lock.unlock()
                 return Unmanaged.passUnretained(event)
             }
-            lock.lock()
-            // Space while the dictation key is physically held = hands-free lock.
+            // Space while a bare-modifier dictation key is physically held = hands-free lock.
             // Timing-free by construction — both keys are simply down together.
-            if keyCode == 49, processor.isKeyHeld {
+            if case .bareModifier = trigger, keyCode == 49, processor.isKeyHeld {
                 let fx = processor.handle(.spaceLock, at: now)
                 lock.unlock()
                 apply(fx)
@@ -307,6 +375,26 @@ public final class EventTapEngine {
             lock.unlock()
             apply(fx)
             return Unmanaged.passUnretained(event) // typing passes through
+
+        case .keyUp:
+            guard event.getIntegerValueField(.eventSourceUserData) != SyntheticEventTag.magic else {
+                return Unmanaged.passUnretained(event)
+            }
+            lock.lock()
+            let decision = chordTracker.handleKeyUp(keyCode: keyCode)
+            switch decision {
+            case .dictationChordUp:
+                let fx = processor.handle(.hotkeyUp, at: now)
+                lock.unlock()
+                apply(fx)
+                return nil // consume keyUp of custom dictation chord
+            case .consumeOnly:
+                lock.unlock()
+                return nil // consume keyUp of suppressed global shortcut / chord
+            default:
+                lock.unlock()
+                return Unmanaged.passUnretained(event)
+            }
 
         default:
             return Unmanaged.passUnretained(event)

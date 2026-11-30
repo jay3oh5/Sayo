@@ -50,13 +50,25 @@ public struct GeminiTranscriptionService: TranscriptionServicing {
         // the only audio artifact that persists.
         try? FileManager.default.removeItem(at: encoded.url)
 
-        let policy = settings.formattingPolicy
+        let activeModeID = settings.activeModeID
+        let resolvedMode = ModeStore().resolveMode(activeModeID: activeModeID, bundleID: context.targetAppBundleID)
+        let basePolicy = settings.formattingPolicy
+        let effectivePolicy: SettingsStore.FormattingPolicy
+        if resolvedMode?.disablesCleanup == true {
+            // Verbatim mode explicitly requests word-for-word transcription with no rewrite pass.
+            effectivePolicy = SettingsStore.FormattingPolicy(nativeSmart: false, cleanupPass: false)
+        } else if activeModeID != nil, let resolvedMode, !resolvedMode.instruction.isEmpty {
+            // An explicit user-selected writing mode engages the cleanup pass for its instruction.
+            effectivePolicy = SettingsStore.FormattingPolicy(nativeSmart: basePolicy.nativeSmart, cleanupPass: true)
+        } else {
+            effectivePolicy = basePolicy
+        }
         // Read once per dictation: a toggle flipped mid-flight must not change
         // the rules this transcript is being produced under.
         let vocabulary = Self.vocabularyIfEnabled()
         let deadline = TimeoutPolicy.overallDeadline(audioDuration: durationSeconds)
         var raw = try await transcribeWithRetry(
-            flacData: flacData, config: config, policy: policy,
+            flacData: flacData, config: config, policy: effectivePolicy,
             vocabulary: vocabulary, deadline: deadline
         )
 
@@ -69,7 +81,7 @@ public struct GeminiTranscriptionService: TranscriptionServicing {
             // Sending this one down the old endpoint would leave a rare branch
             // silently on a different pipeline.
             raw = (try? await sendTranscribe(
-                flacData: flacData, config: config, policy: policy,
+                flacData: flacData, config: config, policy: effectivePolicy,
                 vocabulary: vocabulary, deadline: deadline
             )) ?? ""
             trimmedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -79,25 +91,26 @@ public struct GeminiTranscriptionService: TranscriptionServicing {
             throw TranscriptionError.emptyTranscript
         }
 
-        guard policy.cleanupPass else {
+        guard effectivePolicy.cleanupPass else {
             // Dictionary rules are a HARD guarantee — they apply on every path
             // (audit L9). The gate is deliberately NOT run here: with no second
             // model there is no independent reference, and validate(raw:X, cleaned:X)
             // passes trivially, so running it would be theatre rather than safety.
             let rules = DictionaryStore().replacementRules()
-            let text = ReplacementEngine.apply(rules, to: trimmedRaw)
+            let snippetContext = SnippetTemplateEngine.Context.live(appName: context.targetAppName)
+            let text = ReplacementEngine.apply(rules, to: trimmedRaw, snippetContext: snippetContext)
             return TranscriptionResult(
                 rawTranscript: trimmedRaw,
                 cleanedTranscript: text,
-                modelID: "\(config.transcribeModel)/\(policy.mode.rawValue)"
+                modelID: "\(config.transcribeModel)/\(effectivePolicy.mode.rawValue)"
             )
         }
 
-        let cleaned = await cleanupOrFallback(raw: trimmedRaw, context: context, config: config)
+        let cleaned = await cleanupOrFallback(raw: trimmedRaw, mode: resolvedMode, context: context, config: config)
         return TranscriptionResult(
             rawTranscript: trimmedRaw,
             cleanedTranscript: cleaned,
-            modelID: "\(config.transcribeModel)/\(policy.mode.rawValue)+\(config.cleanupModel)"
+            modelID: "\(config.transcribeModel)/\(effectivePolicy.mode.rawValue)+\(config.cleanupModel)"
         )
     }
 
@@ -192,35 +205,43 @@ public struct GeminiTranscriptionService: TranscriptionServicing {
         }
     }
 
-    private func cleanupOrFallback(raw: String, context: DictationContext, config: GeminiConfig) async -> String {
-        let tone = PromptV1.toneCategory(forBundleID: context.targetAppBundleID)
+    private func cleanupOrFallback(raw: String, mode: WritingMode?, context: DictationContext, config: GeminiConfig) async -> String {
         let dictionary = DictionaryStore()
         let prompt = PromptV1.cleanupPrompt(
             raw: raw,
-            tone: tone,
+            mode: mode,
             vocabulary: dictionary.sanitizedVocabulary(),
             spellings: dictionary.spellings()
         )
+        let transformative = mode?.allowsTransformativeRewrite ?? false
         do {
             let response = try await client.cleanup(
                 prompt: prompt, model: config.cleanupModel,
                 endpoint: config.endpoint, deadline: Self.cleanupDeadline
             )
             let cleaned = ValidationGate.stripArtifacts(response)
-            let verdict = ValidationGate.validate(raw: raw, cleaned: cleaned)
+            let verdict = ValidationGate.validate(
+                raw: raw,
+                cleaned: cleaned,
+                allowsTransformativeRewrite: transformative
+            )
+            let snippetContext = SnippetTemplateEngine.Context.live(appName: context.targetAppName)
             guard verdict.accepted else {
                 let trips = settings.recordGateTrip()
                 Log.transcription.warning("cleanup gate REJECTED (\(verdict.reason ?? "?", privacy: .public), trip #\(trips) in 24h) — inserting raw")
-                autoDegradeIfNeeded(trips: trips)
-                return ReplacementEngine.apply(dictionary.replacementRules(), to: raw)
+                if !transformative {
+                    autoDegradeIfNeeded(trips: trips)
+                }
+                return ReplacementEngine.apply(dictionary.replacementRules(), to: raw, snippetContext: snippetContext)
             }
             // The dictionary's hard guarantee: explicit wrong→right rules always win.
-            return ReplacementEngine.apply(dictionary.replacementRules(), to: cleaned)
+            return ReplacementEngine.apply(dictionary.replacementRules(), to: cleaned, snippetContext: snippetContext)
         } catch {
             // Deadline miss / network hiccup on cleanup never costs the dictation —
             // and the dictionary guarantee still holds (audit L9).
             Log.transcription.info("cleanup unavailable (\(String(describing: error), privacy: .public)) — inserting raw")
-            return ReplacementEngine.apply(dictionary.replacementRules(), to: raw)
+            let snippetContext = SnippetTemplateEngine.Context.live(appName: context.targetAppName)
+            return ReplacementEngine.apply(dictionary.replacementRules(), to: raw, snippetContext: snippetContext)
         }
     }
 

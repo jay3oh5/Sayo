@@ -59,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItemController = StatusItemController(
             onOpenHistory: { [weak controller] in controller?.openHistory() },
             onPasteLast: { [weak controller] in controller?.pasteLastTranscript() },
+            onOpenModes: { [weak controller] in controller?.openModes() },
             onOpenSettings: { [weak controller] in controller?.openSettings() },
             onStartHandsFree: { [weak controller] in controller?.startHandsFree() },
             onStopHandsFree: { [weak controller] in controller?.stopHandsFree() },
@@ -134,6 +135,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.dictationController?.openSettings(section: section)
             case "history": self?.dictationController?.openHistory()
             case "dictionary": self?.dictationController?.openDictionary()
+            case "modes": self?.dictationController?.openModes()
+            case "mode":
+                if let section {
+                    self?.dictationController?.selectWritingMode(identifier: section)
+                }
             case "onboarding":
                 self?.dictationController?.presentOnboardingManually()
                 if let section, let index = Int(section), (0..<7).contains(index) {
