@@ -284,4 +284,100 @@ final class LiveTranscriptionSessionTests: XCTestCase {
             return XCTFail("whitespace-only text must not be inserted, got \(outcome)")
         }
     }
+
+    func testMultiSegmentFinishWaitsForTrailingFinalWhenPartialIsActive() async throws {
+        final class DelayedTrailingTransport: LiveTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var initial: [Data]
+            private let trailing: Data
+            private var trailingDelivered = false
+            private var activityEndContinuation: CheckedContinuation<Void, Never>?
+            private var activityEndReceived = false
+
+            init(initial: [Data], trailing: Data) {
+                self.initial = initial
+                self.trailing = trailing
+            }
+
+            func connect() async throws {}
+
+            func send(_ data: Data) async throws {
+                if let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                   let realtime = root["realtimeInput"] as? [String: Any],
+                   realtime["activityEnd"] != nil {
+                    lock.lock()
+                    activityEndReceived = true
+                    let cont = activityEndContinuation
+                    activityEndContinuation = nil
+                    lock.unlock()
+                    cont?.resume()
+                }
+            }
+
+            func receive() async throws -> Data {
+                lock.lock()
+                if !initial.isEmpty {
+                    let next = initial.removeFirst()
+                    lock.unlock()
+                    return next
+                }
+                let alreadyDelivered = trailingDelivered
+                let alreadyEnded = activityEndReceived
+                if !alreadyDelivered {
+                    trailingDelivered = true
+                }
+                lock.unlock()
+                if !alreadyDelivered {
+                    if !alreadyEnded {
+                        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                            lock.lock()
+                            if activityEndReceived {
+                                lock.unlock()
+                                cont.resume()
+                            } else {
+                                activityEndContinuation = cont
+                                lock.unlock()
+                            }
+                        }
+                    }
+                    try await Task.sleep(nanoseconds: 60_000_000)
+                    return trailing
+                }
+                try await Task.sleep(nanoseconds: 30_000_000_000)
+                throw URLError(.timedOut)
+            }
+
+            func close() {}
+        }
+
+        let transport = DelayedTrailingTransport(
+            initial: [
+                setupCompleteFrame(),
+                finalFrame("First sentence."),
+                partialFrame("Second sent"),
+            ],
+            trailing: finalFrame("Second sentence.")
+        )
+        let session = LiveTranscriptionSession(transport: transport, setup: LiveSetup())
+        try await session.start()
+        try await Task.sleep(nanoseconds: 120_000_000)
+        let outcome = await session.finish(deadline: 2.0)
+        XCTAssertEqual(outcome, .completed("First sentence. Second sentence."),
+                       "finish() must wait for the second segment's final when an active partial follows an earlier final")
+    }
+
+    func testTurnCompleteAfterActivityEndCompletesImmediately() async throws {
+        let turnComplete = frame(["serverContent": ["turnComplete": true]])
+        let transport = FakeTransport(script: [
+            setupCompleteFrame(),
+            finalFrame("All done."),
+            turnComplete,
+        ])
+        let session = makeSession(transport)
+        try await session.start()
+        session.enqueue(Data(repeating: 0x01, count: 3_328))
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let outcome = await session.finish(deadline: 2.0)
+        XCTAssertEqual(outcome, .completed("All done."))
+    }
 }

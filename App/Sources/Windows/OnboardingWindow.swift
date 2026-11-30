@@ -15,6 +15,7 @@
 import AppKit
 import ApplicationServices
 import AVFoundation
+import ServiceManagement
 import SwiftUI
 import JotCore
 
@@ -86,6 +87,7 @@ private struct OnboardingFlow: View {
     /// "I accidentally skipped past the key screen and I can't get back."
     @State private var backStack: [Screen] = []
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var grad: CGFloat { scheme == .dark ? 25 : 0 }
 
     var body: some View {
@@ -93,7 +95,7 @@ private struct OnboardingFlow: View {
             Spacer(minLength: JotUI.Spacing.l)
             currentScreen
                 .frame(maxWidth: 480)
-                .transition(.asymmetric(
+                .transition(reduceMotion ? .opacity : .asymmetric(
                     insertion: .move(edge: .trailing).combined(with: .opacity),
                     removal: .move(edge: .leading).combined(with: .opacity)
                 ))
@@ -121,7 +123,7 @@ private struct OnboardingFlow: View {
                 .transition(.opacity)
             }
         }
-        .animation(JotMotion.expressiveDefaultSpatial, value: screen)
+        .animation(reduceMotion ? nil : JotMotion.expressiveDefaultSpatial, value: screen)
         // jot://onboarding/<n> — deep-link to a screen (automation + UI checks).
         .onReceive(NotificationCenter.default.publisher(for: .onboardingJumpToScreen)) { note in
             if let index = note.object as? Int, let target = Screen(rawValue: index) {
@@ -168,6 +170,9 @@ private struct OnboardingFlow: View {
                     .frame(width: 6, height: 6)
             }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Setup progress")
+        .accessibilityValue("Step \(screen.rawValue + 1) of \(Screen.allCases.count)")
     }
 }
 
@@ -204,10 +209,11 @@ private struct ScreenScaffold<Content: View>: View {
 private struct PrimaryButton: View {
     let title: String
     var disabled = false
+    var isDefaultAction = true
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
+        let button = Button(action: action) {
             Text(title)
                 .font(JotUI.TypeScale.title())
                 // Disabled needs its OWN pair. Keeping onPrimary (a dark navy in
@@ -226,6 +232,12 @@ private struct PrimaryButton: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
+
+        if isDefaultAction {
+            button.keyboardShortcut(.defaultAction)
+        } else {
+            button
+        }
     }
 }
 
@@ -279,7 +291,7 @@ private struct WelcomeScreen: View {
     var body: some View {
         ScreenScaffold("Speak. It types.", "Hold a key, say the thing, and polished text lands wherever your cursor is.") {
             VStack(spacing: JotUI.Spacing.m) {
-                WaveformView(level: demoLevel, processing: false)
+                WaveformView(staticLevel: demoLevel, processing: false)
                     .frame(width: 200, height: 48)
                     .background(Capsule().fill(JotUI.Colors.surface).shadow(color: .black.opacity(0.15), radius: 10, y: 2))
                 demoText
@@ -392,6 +404,11 @@ private struct APIKeyScreen: View {
                         .textFieldStyle(.roundedBorder)
                         .font(JotUI.TypeScale.code)
                         .frame(width: 320)
+                        .onSubmit {
+                            if !key.trimmingCharacters(in: .whitespaces).isEmpty {
+                                validate()
+                            }
+                        }
                     if failed {
                         Text(rejection.map { "That key was rejected: \($0)" }
                              ?? "That key didn't work — check it in AI Studio.")
@@ -415,7 +432,7 @@ private struct APIKeyScreen: View {
                             .foregroundStyle(JotUI.Colors.error)
                     }
                     if noModelAccess {
-                        Text("That key works, but it can't reach Jot's transcription model yet. Setup continues — ask for access, then try a dictation.")
+                        Text("That key works, but it can't reach Sayo's transcription model yet. Setup continues — ask for access, then try a dictation.")
                             .font(JotUI.TypeScale.labelSmall())
                             .foregroundStyle(JotUI.Colors.error)
                             .multilineTextAlignment(.center)
@@ -505,6 +522,7 @@ private struct MicScreen: View {
     @State private var granted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     @State private var level: Float = 0
     @State private var meter: AudioCaptureEngine?
+    @State private var meterStartTask: Task<Void, Never>?
     @State private var heard = false
     @State private var advancing = false
     @State private var speechFrames = 0
@@ -549,7 +567,7 @@ private struct MicScreen: View {
             VStack(spacing: JotUI.Spacing.m) {
                 if granted {
                     ZStack {
-                        WaveformView(level: level, processing: false)
+                        WaveformView(staticLevel: level, processing: false)
                             .opacity(heard ? 0 : 1)
                         if heard {
                             Image(systemName: "checkmark.circle.fill")
@@ -580,13 +598,13 @@ private struct MicScreen: View {
                             .transition(.opacity)
                     }
                     if inputs.count > 1 {
-                        Picker("", selection: Binding(
+                        Picker("Microphone", selection: Binding(
                             get: { selectedInput ?? AudioInputDevices.currentDefaultID() },
                             set: { newValue in
                                 guard let newValue, newValue != selectedInput else { return }
                                 selectedInput = newValue
                                 // Moves the SYSTEM default, exactly like the menu
-                                // bar picker and Control Center — Jot always
+                                // bar picker and Control Center — Sayo always
                                 // records from the default rather than pinning a
                                 // device, which kills the tap on macOS 26.
                                 AudioInputDevices.setDefault(id: newValue)
@@ -682,7 +700,7 @@ private struct MicScreen: View {
         guard !heard else { return nil }
         let name = currentInputName ?? "this input"
         if deadDevice {
-            return ("No sound is reaching Jot from \(name). Pick a different input below.", true)
+            return ("No sound is reaching Sayo from \(name). Pick a different input below.", true)
         }
         if maxLevel >= 0.06 {
             // Something is definitely arriving — say so, even before it is loud
@@ -706,6 +724,7 @@ private struct MicScreen: View {
         maxLevel = 0
         settled = false
         deadCheck?.invalidate()
+        meterStartTask?.cancel()
         // Bluetooth inputs can take a second or two to negotiate before the first
         // buffer lands, so this waits well past the built-in mic's ~270ms.
         deadCheck = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: false) { _ in
@@ -726,11 +745,18 @@ private struct MicScreen: View {
             }
         }
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("onboarding-mic-test.caf")
-        try? engine.start(writingTo: scratch)
         meter = engine
+        meterStartTask = Task { @MainActor in
+            try? await engine.start(writingTo: scratch)
+            if Task.isCancelled {
+                engine.cancel()
+            }
+        }
     }
 
     private func stopMeter() {
+        meterStartTask?.cancel()
+        meterStartTask = nil
         // Fire-and-forget: the meter's audio is a scratch file nobody reads, and
         // the screen must never wait on teardown.
         if let engine = meter {
@@ -750,7 +776,7 @@ private struct AccessibilityScreen: View {
     @State private var slowGrant = false
 
     var body: some View {
-        ScreenScaffold("Let it type for you.", "macOS needs your OK before Jot can place text at your cursor.") {
+        ScreenScaffold("Let it type for you.", "macOS needs your OK before Sayo can place text at your cursor.") {
             VStack(spacing: JotUI.Spacing.m) {
                 PermissionCard(icon: "keyboard", title: "Accessibility", granted: granted) {
                     let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -822,7 +848,7 @@ private struct GlobeKeyScreen: View {
                 }
 
                 if FnUsageAdvisor.karabinerIsPresent() {
-                    Text("Karabiner-Elements is running — if fn doesn't respond, add Jot to its exclusions.")
+                    Text("Karabiner-Elements is running — if fn doesn't respond, add Sayo to its exclusions.")
                         .font(JotUI.TypeScale.labelSmall())
                         .foregroundStyle(JotUI.Colors.onSurfaceVariant)
                         .multilineTextAlignment(.center)
@@ -851,7 +877,7 @@ private struct HowToScreen: View {
     private let keyName = SettingsStore().hotkeyKey.displayName
 
     var body: some View {
-        ScreenScaffold("Talk to Jot.", "Three gestures — that's the whole product.") {
+        ScreenScaffold("Talk to Sayo.", "Three gestures — that's the whole product.") {
             VStack(spacing: JotUI.Spacing.m) {
                 VStack(alignment: .leading, spacing: JotUI.Spacing.s) {
                     gestureRow(keys: [keyName], title: "Hold and talk",
@@ -973,7 +999,7 @@ private struct TryItScreen: View {
                 // quiet option only while it's empty (dogfood: "Skip for now"
                 // lingering after success wasn't helpful).
                 if hasWords {
-                    PrimaryButton(title: "Continue", action: onNext)
+                    PrimaryButton(title: "Continue", isDefaultAction: false, action: onNext)
                 } else {
                     Button("Skip for now", action: onNext)
                         .buttonStyle(.plain)
@@ -1069,9 +1095,11 @@ private struct TryItScreen: View {
 
 private struct DoneScreen: View {
     let onFinish: () -> Void
-    // Default ON — consent by visibility; the finish handler reconciles against
-    // the real SMAppService state, so unchecking on a re-run actually disables.
-    @State private var launchAtLogin = true
+    // Default ON for first-time setup; on a re-run reflect the real macOS login
+    // item state so re-opening onboarding doesn't silently flip it back on.
+    @State private var launchAtLogin = SettingsStore().hasCompletedOnboarding
+        ? (SMAppService.mainApp.status == .enabled)
+        : true
 
     var body: some View {
         ScreenScaffold("You're set.", "Sayo lives in your menu bar now. Hold \(SettingsStore().hotkeyKey.displayName) anywhere and start talking.") {
@@ -1146,5 +1174,3 @@ private struct ConfettiBurst: View {
         }
     }
 }
-
-import ServiceManagement

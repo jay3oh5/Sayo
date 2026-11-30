@@ -27,6 +27,8 @@ public enum LiveEvent: Equatable, Sendable {
     /// Authoritative text for a finished speech segment. In SMART mode this is
     /// already cleaned and formatted.
     case final(String)
+    /// The server finished processing the current turn after `activityEnd`.
+    case turnComplete
     /// The server is closing the session — the 10-minute cap, or its own reasons.
     case goAway
     /// An error envelope. Terminal for the session.
@@ -133,6 +135,9 @@ public enum LiveProtocol {
             }
             if let text = transcriptText(content, "inputTranscription", "input_transcription") {
                 return .final(text)
+            }
+            if (content["turnComplete"] as? Bool) == true || (content["turn_complete"] as? Bool) == true {
+                return .turnComplete
             }
         }
         if root["goAway"] != nil || root["go_away"] != nil { return .goAway }

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import AppKit
 import JotCore
 import SwiftUI
 
@@ -31,8 +32,18 @@ enum PillState: Equatable {
 
 @MainActor
 final class PillModel: ObservableObject {
+    /// Non-published live amplitude box read directly inside WaveformView's
+    /// Canvas closure so 10–30Hz audio buffers never invalidate PillRootView or PillView.
+    @MainActor
+    final class LevelBox {
+        var value: Float = 0
+    }
+
+    let levelBox = LevelBox()
+
     @Published var state: PillState = .idleDot
-    @Published var level: Float = 0
+    /// Only published when Reduce Motion is enabled (drives static opacity bars).
+    @Published var staticLevel: Float = 0
     @Published var elapsed: TimeInterval = 0
     /// Still-working slow state (>3s in processing — TimeoutPolicy.slowStateUI).
     @Published var slow = false
@@ -45,4 +56,13 @@ final class PillModel: ObservableObject {
     @Published var corrected: String = ""
     /// The kept/cut runs to animate. Empty means show plain text.
     @Published var correction: [TranscriptDiff.Segment] = []
+
+    func updateLevel(_ newLevel: Float) {
+        levelBox.value = newLevel
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            if abs(staticLevel - newLevel) >= 0.04 || newLevel == 0 {
+                staticLevel = newLevel
+            }
+        }
+    }
 }

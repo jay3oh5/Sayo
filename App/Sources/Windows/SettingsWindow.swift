@@ -23,7 +23,6 @@ import JotCore
 /// Your data (History, Dictionary) on top; app configuration below.
 @MainActor
 final class MainWindowController: NSWindowController {
-    private var hosting: NSHostingView<MainView>?
     private let model: MainWindowModel
     private var titleObserver: AnyCancellable?
 
@@ -35,13 +34,15 @@ final class MainWindowController: NSWindowController {
         model = MainWindowModel()
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 880, height: 580),
-            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
+        window.minSize = NSSize(width: 760, height: 480)
         window.title = model.selection.title
         window.titlebarAppearsTransparent = true
         window.center()
+        window.setFrameAutosaveName("SayoMainWindow")
         super.init(window: window)
         // System Settings idiom: the titlebar names the selected pane (the app
         // name already anchors the sidebar header).
@@ -129,7 +130,19 @@ private struct MainView: View {
             Divider()
             detail
         }
-        .frame(minWidth: 880, minHeight: 580)
+        .frame(minWidth: 760, minHeight: 480)
+    }
+
+    private func shortcutKey(for section: MainSection) -> KeyEquivalent? {
+        switch section {
+        case .history: return "1"
+        case .dictionary: return "2"
+        case .general: return "3"
+        case .dictation: return "4"
+        case .privacy: return "5"
+        case .advanced: return "6"
+        case .about: return "7"
+        }
     }
 
     private var sidebar: some View {
@@ -140,7 +153,7 @@ private struct MainView: View {
                 .padding(.top, 20)
                 .padding(.bottom, 12)
             ForEach(MainSection.dataSections) { section in
-                SidebarRow(section: section, selected: model.selection == section) {
+                SidebarRow(section: section, selected: model.selection == section, shortcut: shortcutKey(for: section)) {
                     model.selection = section
                 }
             }
@@ -151,7 +164,7 @@ private struct MainView: View {
                 .padding(.top, 16)
                 .padding(.bottom, 4)
             ForEach(MainSection.settingsSections) { section in
-                SidebarRow(section: section, selected: model.selection == section) {
+                SidebarRow(section: section, selected: model.selection == section, shortcut: shortcutKey(for: section)) {
                     model.selection = section
                 }
             }
@@ -194,10 +207,16 @@ private struct MainView: View {
 private struct SidebarRow: View {
     let section: MainSection
     let selected: Bool
+    var shortcut: KeyEquivalent? = nil
     let action: () -> Void
     @State private var hovering = false
 
     var body: some View {
+        rowButton
+            .modifier(OptionalCommandShortcut(key: shortcut))
+    }
+
+    private var rowButton: some View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: section.icon)
@@ -205,13 +224,15 @@ private struct SidebarRow: View {
                     .foregroundStyle(.white)
                     .frame(width: 22, height: 22)
                     .background(RoundedRectangle(cornerRadius: 6).fill(section.tileColor))
+                    .accessibilityHidden(true)
                 Text(section.title)
                     .font(JotUI.TypeScale.body())
-                    .foregroundStyle(selected ? Color.white : .primary)
+                    .foregroundStyle(selected ? JotUI.Colors.onPrimary : .primary)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
+            .contentShape(RoundedRectangle(cornerRadius: JotUI.Radius.small))
             .background(
                 RoundedRectangle(cornerRadius: JotUI.Radius.small)
                     .fill(selected ? JotUI.Colors.primary
@@ -220,8 +241,22 @@ private struct SidebarRow: View {
             )
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled(false)
         .onHover { hovering = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct OptionalCommandShortcut: ViewModifier {
+    let key: KeyEquivalent?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let key {
+            content.keyboardShortcut(key, modifiers: .command)
+        } else {
+            content
+        }
     }
 }
 
@@ -306,6 +341,7 @@ struct DictationPane: View {
     @State private var showIdleDot = SettingsStore().showIdleIndicator
     @State private var noiseHandling = SettingsStore().experimentalNoiseHandling
     @State private var liveTranscription = SettingsStore().liveTranscription
+    @State private var legacyEndpoint = SettingsStore().usesLegacyTranscribeEndpoint
     
     @State private var inputs: [AudioInputDevices.Device] = []
     @State private var preferredInputUID: String? = SettingsStore().preferredInputDeviceUID
@@ -389,11 +425,11 @@ struct DictationPane: View {
                     // live cannot run alongside it. Disabling the control says so;
                     // leaving it tappable but inert is the exact silent no-op this
                     // app keeps writing comments about.
-                    .disabled(settings.usesLegacyTranscribeEndpoint)
+                    .disabled(legacyEndpoint)
             } header: {
                 Text("Experimental")
             } footer: {
-                if settings.usesLegacyTranscribeEndpoint {
+                if legacyEndpoint {
                     Text("Live transcription is unavailable while the legacy transcription endpoint is on in Advanced.")
                 } else {
                     VStack(alignment: .leading, spacing: 4) {
@@ -413,6 +449,7 @@ struct DictationPane: View {
             currentSystemMicName = AudioInputDevices.currentDefaultName()
             preferredInputUID = settings.preferredInputDeviceUID
             restoreMic = settings.restoreMicAfterDictation
+            legacyEndpoint = settings.usesLegacyTranscribeEndpoint
         }
         .onReceive(NotificationCenter.default.publisher(for: .jotDefaultInputChanged).receive(on: RunLoop.main)) { _ in
             inputs = AudioInputDevices.list()
@@ -430,6 +467,9 @@ struct DictationPane: View {
             }
             if note.object as? String == "liveTranscription" {
                 liveTranscription = settings.liveTranscription
+            }
+            if note.object as? String == "legacyTranscribeEndpoint" {
+                legacyEndpoint = settings.usesLegacyTranscribeEndpoint
             }
             // Auto-degrade flips this one off after three gate trips, so a stale
             // ON toggle would make the user's next tap a silent no-op.
@@ -510,14 +550,17 @@ struct AdvancedPane: View {
     /// stale the day the preview model was retired (dogfood).
     private static let defaultConfig = GeminiConfig()
     @State private var apiKey = ""
+    @State private var storedKeyExists = KeychainStore.loadAPIKey() != nil
     @State private var keyStatus: KeyStatus = KeychainStore.loadAPIKey() == nil ? .missing : .stored
+    @State private var confirmingRemoveKey = false
     @State private var endpoint = SettingsStore().endpointOverride ?? ""
     @State private var transcribeModel = SettingsStore().transcribeModelOverride ?? ""
     @State private var cleanupModel = SettingsStore().cleanupModelOverride ?? ""
+    @State private var allowURLAutomation = SettingsStore().allowURLAutomation
 
     enum KeyStatus { case missing, stored, validating, valid, invalid, saveFailed, savedOffline }
 
-    private var hasStoredKey: Bool { keyStatus == .stored || keyStatus == .valid || keyStatus == .savedOffline }
+    private var hasStoredKey: Bool { storedKeyExists || keyStatus == .stored || keyStatus == .valid || keyStatus == .savedOffline }
 
     private var endpointLooksBroken: Bool {
         // Same predicate the effective config uses — the warning and reality
@@ -525,6 +568,17 @@ struct AdvancedPane: View {
         let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         return !trimmed.isEmpty && SettingsStore.usableEndpointURL(trimmed) == nil
     }
+
+    private var customEndpointHost: String? {
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = SettingsStore.usableEndpointURL(trimmed),
+              url.host?.lowercased() != Self.defaultConfig.endpoint.host?.lowercased() else {
+            return nil
+        }
+        return url.host
+    }
+
     @State private var legacyEndpoint = SettingsStore().usesLegacyTranscribeEndpoint
 
     var body: some View {
@@ -534,9 +588,10 @@ struct AdvancedPane: View {
                     SecureField("API key", text: $apiKey,
                                 prompt: Text(hasStoredKey ? "••••••••  (stored in Keychain)" : "Paste your key"))
                         .font(JotUI.TypeScale.code)
+                        .onSubmit { saveAndValidate() }
                     keyStatusBadge
                 }
-                if keyStatus == .invalid, KeychainStore.loadAPIKey() != nil {
+                if keyStatus == .invalid, storedKeyExists {
                     Text("That key didn't work — your saved key is unchanged.")
                         .font(JotUI.TypeScale.labelSmall())
                         .foregroundStyle(JotUI.Colors.error)
@@ -555,7 +610,15 @@ struct AdvancedPane: View {
                     Button("Save & Validate") { saveAndValidate() }
                         .disabled(apiKey.trimmingCharacters(in: .whitespaces).isEmpty)
                     if hasStoredKey {
-                        Button("Remove Key…", role: .destructive) { removeKey() }
+                        Button("Remove Key…", role: .destructive) {
+                            confirmingRemoveKey = true
+                        }
+                        .confirmationDialog(
+                            "Remove your Gemini API key from this Mac's Keychain? Dictation won't work until you add another key.",
+                            isPresented: $confirmingRemoveKey
+                        ) {
+                            Button("Remove Key", role: .destructive) { removeKey() }
+                        }
                     }
                     Spacer()
                     Link("Get a key in Google AI Studio", destination: URL(string: "https://aistudio.google.com/apikey")!)
@@ -564,7 +627,11 @@ struct AdvancedPane: View {
             } header: {
                 Text("Gemini API key")
             } footer: {
-                Text("Stored in your Mac's Keychain and only ever sent to Google.")
+                if let customHost = customEndpointHost {
+                    Text("Stored in your Mac's Keychain. With the custom endpoint below active, your API key and audio are sent to \(customHost).")
+                } else {
+                    Text("Stored in your Mac's Keychain and only ever sent to Google.")
+                }
             }
 
             Section {
@@ -576,7 +643,11 @@ struct AdvancedPane: View {
                         settings.setEndpointOverride(trimmed.isEmpty ? nil : trimmed)
                     }
                 if endpointLooksBroken {
-                    Text("Not a valid http(s) URL — the default endpoint is being used.")
+                    Text("Must be an https:// URL (or http://localhost for local testing) without embedded credentials — the default endpoint is being used.")
+                        .font(JotUI.TypeScale.labelSmall())
+                        .foregroundStyle(JotUI.Colors.error)
+                } else if let customHost = customEndpointHost {
+                    Label("Custom endpoint active: audio and your API key will be sent to \(customHost) instead of Google.", systemImage: "exclamationmark.triangle.fill")
                         .font(JotUI.TypeScale.labelSmall())
                         .foregroundStyle(JotUI.Colors.error)
                 }
@@ -608,12 +679,39 @@ struct AdvancedPane: View {
             } footer: {
                 Text("Sayo transcribes through Gemini's newer interactions endpoint, which is what makes Smart transcription possible. If it starts misbehaving, this switches back to the older one — transcription still works, but it will be word-for-word and Smart transcription will have no effect.")
             }
+
+            Section {
+                Toggle("Allow URL scheme to start recording", isOn: $allowURLAutomation)
+                    .onChange(of: allowURLAutomation) { _, enabled in
+                        settings.setAllowURLAutomation(enabled)
+                    }
+            } header: {
+                Text("Automation")
+            } footer: {
+                Text("Lets tools like Raycast or Shortcuts start hands-free dictation via sayo://start-hands-free. Off by default so websites or links cannot activate your microphone unexpectedly.")
+            }
+        }
+        .onAppear {
+            storedKeyExists = KeychainStore.loadAPIKey() != nil
+            if keyStatus == .missing || keyStatus == .stored {
+                keyStatus = storedKeyExists ? .stored : .missing
+            }
+            allowURLAutomation = settings.allowURLAutomation
+            legacyEndpoint = settings.usesLegacyTranscribeEndpoint
         }
         // Key saved elsewhere (onboarding, dev-file migration) while this pane is
         // open: refresh the badge — but never clobber in-flight feedback.
         .onReceive(NotificationCenter.default.publisher(for: .gtSettingDidChange).receive(on: RunLoop.main)) { note in
-            if note.object as? String == "apiKey", keyStatus == .missing || keyStatus == .stored {
-                keyStatus = KeychainStore.loadAPIKey() == nil ? .missing : .stored
+            let changedKey = note.object as? String
+            if changedKey == "apiKey" {
+                storedKeyExists = KeychainStore.loadAPIKey() != nil
+                if keyStatus == .missing || keyStatus == .stored {
+                    keyStatus = storedKeyExists ? .stored : .missing
+                }
+            } else if changedKey == "allowURLAutomation" {
+                allowURLAutomation = settings.allowURLAutomation
+            } else if changedKey == "legacyTranscribeEndpoint" {
+                legacyEndpoint = settings.usesLegacyTranscribeEndpoint
             }
         }
     }
@@ -659,6 +757,7 @@ struct AdvancedPane: View {
             case .valid, .unreachable:
                 if KeychainStore.saveAPIKey(key) {
                     apiKey = ""
+                    storedKeyExists = true
                     keyStatus = check == .valid ? .valid : .savedOffline
                 } else {
                     // A green check over a lost key is the worst possible lie.
@@ -673,6 +772,7 @@ struct AdvancedPane: View {
     private func removeKey() {
         KeychainStore.deleteAPIKey(notify: true)
         apiKey = ""
+        storedKeyExists = false
         keyStatus = .missing
     }
 }

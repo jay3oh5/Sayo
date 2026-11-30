@@ -52,30 +52,57 @@ public enum KeychainStore {
 
     @discardableResult
     public static func saveAPIKey(_ key: String) -> Bool {
-        deleteAPIKey()
+        let data = Data(key.utf8)
+        let label = "Sayo — Gemini API key"
         for dataProtection in [true, false] {
-            var attributes = baseQuery(dataProtection: dataProtection)
-            attributes[kSecAttrLabel as String] = "Jot — Gemini API key"
-            attributes[kSecValueData as String] = Data(key.utf8)
+            let query = baseQuery(dataProtection: dataProtection)
+            var updateAttributes: [String: Any] = [
+                kSecValueData as String: data,
+                kSecAttrLabel as String: label,
+            ]
             if dataProtection {
-                attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            } else {
-                // In login keychain (dev and ad-hoc builds): create an open access control list
-                // so that updated builds with a new cdhash can access the stored API key
-                // without triggering the macOS Security password authorization dialog on every upgrade.
-                var access: SecAccess?
-                if SecAccessCreate("Jot — Gemini API key" as CFString, nil, &access) == errSecSuccess, let access {
-                    attributes[kSecAttrAccess as String] = access
-                }
+                updateAttributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             }
-            let status = SecItemAdd(attributes as CFDictionary, nil)
-            if status == errSecSuccess {
-                Log.permissions.info("KeychainStore: key saved (\(dataProtection ? "data-protection" : "login", privacy: .public) keychain)")
+            let updateStatus = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
+            if updateStatus == errSecSuccess {
+                // Remove any stale copy in the alternate keychain so loadAPIKey()
+                // never reads an older credential with higher priority.
+                _ = SecItemDelete(baseQuery(dataProtection: !dataProtection) as CFDictionary)
+                Log.permissions.info("KeychainStore: key updated (\(dataProtection ? "data-protection" : "login", privacy: .public) keychain)")
                 NotificationCenter.default.post(name: .gtSettingDidChange, object: "apiKey")
                 return true
             }
-            if status != errSecMissingEntitlement {
-                Log.permissions.error("KeychainStore: save failed (\(status))")
+            if updateStatus == errSecItemNotFound {
+                var attributes = query
+                attributes[kSecAttrLabel as String] = label
+                attributes[kSecValueData as String] = data
+                if dataProtection {
+                    attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                } else {
+                    // In login keychain (dev and ad-hoc builds): create an open access control list
+                    // so that updated builds with a new cdhash can access the stored API key
+                    // without triggering the macOS Security password authorization dialog on every upgrade.
+                    var access: SecAccess?
+                    if SecAccessCreate(label as CFString, nil, &access) == errSecSuccess, let access {
+                        attributes[kSecAttrAccess as String] = access
+                    }
+                }
+                let addStatus = SecItemAdd(attributes as CFDictionary, nil)
+                if addStatus == errSecSuccess {
+                    _ = SecItemDelete(baseQuery(dataProtection: !dataProtection) as CFDictionary)
+                    Log.permissions.info("KeychainStore: key saved (\(dataProtection ? "data-protection" : "login", privacy: .public) keychain)")
+                    NotificationCenter.default.post(name: .gtSettingDidChange, object: "apiKey")
+                    return true
+                }
+                if addStatus != errSecMissingEntitlement {
+                    Log.permissions.error("KeychainStore: save failed (\(addStatus))")
+                    return false
+                }
+                // -34018: unprovisioned build — fall through to the login keychain.
+                continue
+            }
+            if updateStatus != errSecMissingEntitlement {
+                Log.permissions.error("KeychainStore: update failed (\(updateStatus))")
                 return false
             }
             // -34018: unprovisioned build — fall through to the login keychain.
@@ -90,20 +117,28 @@ public enum KeychainStore {
             let status = SecItemDelete(baseQuery(dataProtection: dataProtection) as CFDictionary)
             deleted = deleted || status == errSecSuccess
         }
-        // saveAPIKey's internal delete-before-add must not announce "key removed"
-        // mid-save — only user-initiated removal notifies.
         if deleted, notify {
             NotificationCenter.default.post(name: .gtSettingDidChange, object: "apiKey")
         }
         return deleted
     }
 
-    /// Dev bootstrap until onboarding (M7): if ~/.config/jot/apikey.dev
-    /// exists, migrate its contents into the Keychain and DELETE the file. Lets
-    /// contributors seed a key without any UI, without leaving plaintext behind.
+    /// Dev-only bootstrap: in DEBUG builds, if ~/.config/jot/apikey.dev exists
+    /// as a regular, user-owned, private (0600) file, migrate its contents into
+    /// the Keychain and DELETE the file. Disabled in Release builds so no local
+    /// process can silently overwrite the user's API key via a file drop.
     public static func migrateDevKeyFileIfPresent() {
+        #if DEBUG
         let fileURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/jot/apikey.dev")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue,
+              (perms & 0o077) == 0,
+              let owner = (attrs[.ownerAccountID] as? NSNumber)?.uint32Value,
+              owner == getuid() else {
+            return
+        }
         guard let raw = try? String(contentsOf: fileURL, encoding: .utf8) else { return }
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return }
@@ -111,5 +146,6 @@ public enum KeychainStore {
             try? FileManager.default.removeItem(at: fileURL)
             Log.permissions.info("KeychainStore: migrated dev key file into Keychain (file deleted)")
         }
+        #endif
     }
 }

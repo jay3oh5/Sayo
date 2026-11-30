@@ -31,6 +31,8 @@ public enum AXInserter {
         /// PROVEN focus theft: the focused element belongs to a different app.
         /// A blind ⌘V would paste the transcript into the thief.
         case focusElsewhere
+        /// Focused element is a secure/password field (role or subrole).
+        case secureField
     }
 
     public static func insert(_ text: String, targetPID: pid_t?, bundleID: String?) async -> Result {
@@ -53,6 +55,7 @@ public enum AXInserter {
             return .notPossible
         }
         let element = unsafeDowncast(focused as AnyObject, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(element, 1.5)
 
         // The system-wide focused element must belong to the app the user was
         // dictating into — not whatever stole focus a frame ago (audit L24).
@@ -64,11 +67,17 @@ public enum AXInserter {
             }
         }
 
-        // Never write into secure fields or raw web areas.
+        // Never write into secure fields (role OR subrole) or raw web areas.
         var roleRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
-           let role = roleRef as? String, role == "AXSecureTextField" || role == "AXWebArea" {
-            return .notPossible
+           let role = roleRef as? String {
+            if role == "AXSecureTextField" { return .secureField }
+            if role == "AXWebArea" { return .notPossible }
+        }
+        var subroleRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef) == .success,
+           let subrole = subroleRef as? String, subrole == "AXSecureTextField" {
+            return .secureField
         }
 
         // Readable value is the precondition for verification; without it we cannot
@@ -78,9 +87,11 @@ public enum AXInserter {
         var hadSelection = false
         var selectedRangeRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &selectedRangeRef) == .success,
-           let rangeVal = selectedRangeRef {
+           let rangeVal = selectedRangeRef,
+           CFGetTypeID(rangeVal) == AXValueGetTypeID() {
+            let axRange = unsafeDowncast(rangeVal as AnyObject, to: AXValue.self)
             var range = CFRange(location: 0, length: 0)
-            if AXValueGetValue(rangeVal as! AXValue, .cfRange, &range) {
+            if AXValueGetValue(axRange, .cfRange, &range) {
                 hadSelection = range.length > 0
             }
         } else {
@@ -119,7 +130,12 @@ public enum AXInserter {
             let trimmedAfter = after?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmedAfter == trimmedText && !trimmedText.isEmpty {
-                Log.insertion.warning("AXInserter: target replaced entire field despite zero-length selection — falling to paste")
+                Log.insertion.warning("AXInserter: target replaced entire field despite zero-length selection — restoring original value before fallback")
+                let restored = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, before as CFTypeRef) == .success
+                if !restored {
+                    // Do not let Tier 2 paste duplicate text on top of an already-clobbered field.
+                    return .focusElsewhere
+                }
                 return .notPossible
             }
         }

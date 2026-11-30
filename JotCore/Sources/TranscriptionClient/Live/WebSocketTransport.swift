@@ -29,13 +29,7 @@ public final class WebSocketTransport: LiveTransport, @unchecked Sendable {
     public static let endpoint =
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
-    private let apiKey: @Sendable () -> String
-    private let session: URLSession
-    private var task: URLSessionWebSocketTask?
-    private let lock = NSLock()
-
-    public init(apiKey: @escaping @Sendable () -> String) {
-        self.apiKey = apiKey
+    private static let sharedSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         // Fail fast rather than parking. `waitsForConnectivity` would leave an
         // offline dictation holding an unresolved connection for its whole
@@ -43,7 +37,17 @@ public final class WebSocketTransport: LiveTransport, @unchecked Sendable {
         // can only run once this admits defeat. Matches GeminiClient.
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = 30
-        self.session = URLSession(configuration: config)
+        return URLSession(configuration: config)
+    }()
+
+    private let apiKey: @Sendable () -> String
+    private let session: URLSession
+    private var task: URLSessionWebSocketTask?
+    private let lock = NSLock()
+
+    public init(apiKey: @escaping @Sendable () -> String, session: URLSession? = nil) {
+        self.apiKey = apiKey
+        self.session = session ?? Self.sharedSession
     }
 
     public func connect() async throws {

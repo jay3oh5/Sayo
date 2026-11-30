@@ -39,4 +39,11 @@ public enum AccessibilityWaker {
             AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         }
     }
+
+    /// Clears cached PIDs on system wake so reused or relaunched processes are re-woken.
+    public static func reset() {
+        lock.lock()
+        woken.removeAll()
+        lock.unlock()
+    }
 }

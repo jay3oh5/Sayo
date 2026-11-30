@@ -68,10 +68,14 @@ public actor LiveTranscriptionSession {
 
     private var finals: [String] = []
     private var latestPartial: String = ""
+    private var bytesSentAtLastFinal: Int64 = 0
     private var failure: String?
     private var didSetup = false
     private var activityEndFlushed = false
+    private var turnCompletedAfterActivityEnd = false
     private var closed = false
+    private var flushWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    private var finalWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
 
     /// Partials for the HUD. Separate from the outcome on purpose — nothing that
     /// arrives here is allowed to become the transcript.
@@ -174,6 +178,7 @@ public actor LiveTranscriptionSession {
                     recordFailure("activityEnd failed: \(error)")
                 }
                 activityEndFlushed = true
+                wakeFlushWaiters()
                 return
             }
         }
@@ -191,6 +196,13 @@ public actor LiveTranscriptionSession {
                 case .final(let text):
                     finals.append(text)
                     latestPartial = ""
+                    bytesSentAtLastFinal = ring.acceptedBytes
+                    wakeFinalWaiters()
+                case .turnComplete:
+                    if activityEndFlushed {
+                        turnCompletedAfterActivityEnd = true
+                        wakeFinalWaiters()
+                    }
                 case .goAway:
                     recordFailure("server sent goAway")
                     return
@@ -209,6 +221,80 @@ public actor LiveTranscriptionSession {
 
     private func recordFailure(_ why: String) {
         if failure == nil { failure = why }
+        wakeFlushWaiters()
+        wakeFinalWaiters()
+    }
+
+    private func wakeFlushWaiters() {
+        let waiters = flushWaiters.values
+        flushWaiters.removeAll()
+        for waiter in waiters { waiter.resume(returning: false) }
+    }
+
+    private func timeoutFlushWaiter(_ id: UUID) {
+        if let waiter = flushWaiters.removeValue(forKey: id) {
+            waiter.resume(returning: true)
+        }
+    }
+
+    private func wakeFinalWaiters() {
+        let waiters = finalWaiters.values
+        finalWaiters.removeAll()
+        for waiter in waiters { waiter.resume(returning: false) }
+    }
+
+    private func timeoutFinalWaiter(_ id: UUID) {
+        if let waiter = finalWaiters.removeValue(forKey: id) {
+            waiter.resume(returning: true)
+        }
+    }
+
+    /// Suspends until `activityEndFlushed` becomes true or `timeout` elapses —
+    /// event-driven via actor-owned continuations, zero polling jitter.
+    private func waitForFlush(timeout: TimeInterval) async {
+        guard !activityEndFlushed, failure == nil, !closed else { return }
+        let deadline = Date().addingTimeInterval(timeout)
+        while !activityEndFlushed, failure == nil, !closed {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { break }
+            let id = UUID()
+            let deadlineTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                await self?.timeoutFlushWaiter(id)
+            }
+            let timedOut = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if activityEndFlushed || failure != nil || closed {
+                    continuation.resume(returning: false)
+                } else {
+                    flushWaiters[id] = continuation
+                }
+            }
+            deadlineTask.cancel()
+            if timedOut { break }
+        }
+    }
+
+    private func waitForFinalEvent(timeout: TimeInterval, until predicate: () -> Bool) async {
+        guard !predicate(), failure == nil, !closed else { return }
+        let deadline = Date().addingTimeInterval(timeout)
+        while !predicate(), failure == nil, !closed {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { break }
+            let id = UUID()
+            let deadlineTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                await self?.timeoutFinalWaiter(id)
+            }
+            let timedOut = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if predicate() || failure != nil || closed {
+                    continuation.resume(returning: false)
+                } else {
+                    finalWaiters[id] = continuation
+                }
+            }
+            deadlineTask.cancel()
+            if timedOut { break }
+        }
     }
 
     /// Ends the turn and waits for the server's last word.
@@ -225,17 +311,29 @@ public actor LiveTranscriptionSession {
 
         // Wait for the send loop to actually flush activityEnd before starting
         // the clock on the final transcript.
-        let flushDeadline = Date().addingTimeInterval(2.0)
-        while !activityEndFlushed, failure == nil, Date() < flushDeadline {
-            try? await Task.sleep(nanoseconds: 20_000_000)
-        }
+        await waitForFlush(timeout: 2.0)
         if let failure { close(); return .unusable(failure) }
         guard activityEndFlushed else { close(); return .unusable("activityEnd never flushed") }
 
-        // A final may already have arrived. Otherwise wait, briefly.
-        let finalDeadline = Date().addingTimeInterval(deadline)
-        while finals.isEmpty, failure == nil, Date() < finalDeadline {
-            try? await Task.sleep(nanoseconds: 30_000_000)
+        let finalsAtFlush = finals.count
+        if finals.isEmpty {
+            // No final received yet — wait up to full deadline for the first final.
+            await waitForFinalEvent(timeout: deadline) {
+                !self.finals.isEmpty || self.turnCompletedAfterActivityEnd
+            }
+        } else if !latestPartial.isEmpty {
+            // A previous pause produced an earlier final, AND the user kept
+            // speaking (speculative interim text is active). Wait up to deadline
+            // for that trailing utterance to finalize instead of truncating it.
+            await waitForFinalEvent(timeout: deadline) {
+                self.finals.count > finalsAtFlush || self.turnCompletedAfterActivityEnd
+            }
+        } else if ring.acceptedBytes > bytesSentAtLastFinal, !turnCompletedAfterActivityEnd {
+            // Additional audio was sent after the last final; give the server a
+            // short event-driven settle window for a trailing final or turnComplete.
+            await waitForFinalEvent(timeout: min(deadline, 0.35)) {
+                self.finals.count > finalsAtFlush || self.turnCompletedAfterActivityEnd
+            }
         }
         close()
 
@@ -258,6 +356,8 @@ public actor LiveTranscriptionSession {
     private func close() {
         guard !closed else { return }
         closed = true
+        wakeFlushWaiters()
+        wakeFinalWaiters()
         sendLoop?.cancel()
         receiveLoop?.cancel()
         commandSink.finish()

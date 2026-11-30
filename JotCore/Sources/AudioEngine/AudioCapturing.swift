@@ -81,7 +81,7 @@ public protocol AudioCapturing: AnyObject {
     /// `captureTrailingSpeech` reassigns `onLevel` mid-session, and that
     /// reassignment already starved the noise estimator once. A sink a second
     /// code path can re-point is a proven footgun in this codebase.
-    func start(writingTo url: URL, pcmSink: (@Sendable (Data) -> Void)?) throws
+    func start(writingTo url: URL, pcmSink: (@Sendable (Data) -> Void)?) async throws
     /// Stops and finalizes the file, first draining the HAL's in-flight buffer
     /// so the tail of the last word is not discarded. Safe to call once.
     func stop() async -> AudioCaptureResult
@@ -101,7 +101,7 @@ extension AudioCapturing {
 
     /// For the callers that only ever want a file — onboarding's mic check and
     /// every non-live dictation. Implementers still have to handle the sink.
-    public func start(writingTo url: URL) throws {
-        try start(writingTo: url, pcmSink: nil)
+    public func start(writingTo url: URL) async throws {
+        try await start(writingTo: url, pcmSink: nil)
     }
 }

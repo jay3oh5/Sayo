@@ -61,7 +61,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onPasteLast: { [weak controller] in controller?.pasteLastTranscript() },
             onOpenSettings: { [weak controller] in controller?.openSettings() },
             onStartHandsFree: { [weak controller] in controller?.startHandsFree() },
-            onOpenAbout: { [weak controller] in controller?.openSettings(section: "about") }
+            onStopHandsFree: { [weak controller] in controller?.stopHandsFree() },
+            onOpenAbout: { [weak controller] in controller?.openSettings(section: "about") },
+            isRecording: { [weak controller] in controller?.isRecording ?? false },
+            canPasteLast: { [weak controller] in controller?.canPasteLast ?? false }
         )
         controller.onStatusChange = { [weak self] status in
             self?.statusItemController?.setStatusLine(status)
@@ -118,6 +121,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func dispatch(_ url: URL) {
+        guard let scheme = url.scheme?.lowercased(), scheme == "sayo" || scheme == "jot" else {
+            Log.session.warning("rejected URL with unexpected scheme: \(url.scheme ?? "nil", privacy: .public)")
+            return
+        }
         let command = url.host ?? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let section = url.pathComponents.count > 1 ? url.pathComponents[1] : nil
         Log.session.info("URL command: \(command, privacy: .public)")
@@ -129,14 +136,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "dictionary": self?.dictationController?.openDictionary()
             case "onboarding":
                 self?.dictationController?.presentOnboardingManually()
-                if let section, let index = Int(section) {
+                if let section, let index = Int(section), (0..<7).contains(index) {
                     // A freshly created window hasn't subscribed yet — give the
                     // flow view one beat before the jump (automation hook).
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                         NotificationCenter.default.post(name: .onboardingJumpToScreen, object: index)
                     }
                 }
-            case "start-hands-free": self?.dictationController?.startHandsFree()
+            case "start-hands-free":
+                guard SettingsStore().allowURLAutomation else {
+                    Log.session.warning("blocked sayo://start-hands-free because URL automation is disabled in Settings")
+                    self?.dictationController?.showURLAutomationBlockedNotice()
+                    return
+                }
+                self?.dictationController?.startHandsFree()
             case "stop": self?.dictationController?.coordinator.handle(.finalize)
             #if DEBUG
             // jot://set/<key>/<true|false> — flips a boolean setting through
@@ -148,7 +161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     Self.applyDebugSetting(key: parts[1], value: value)
                 }
             #endif
-            default: Log.session.warning("unknown URL: \(url.absoluteString, privacy: .public)")
+            default: Log.session.warning("unknown URL: \(url.absoluteString, privacy: .private)")
             }
         }
     }

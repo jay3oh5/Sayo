@@ -100,9 +100,19 @@ public final class HistoryStore: @unchecked Sendable {
             return queue
         } catch {
             Log.history.error("HistoryStore: open failed (\(error)) — quarantining and recreating index")
+            let stamp = Int(Date().timeIntervalSince1970)
             let quarantine = databaseURL.deletingPathExtension()
-                .appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970)).sqlite")
+                .appendingPathExtension("corrupt-\(stamp).sqlite")
             try? FileManager.default.moveItem(at: databaseURL, to: quarantine)
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = URL(fileURLWithPath: databaseURL.path + suffix)
+                if FileManager.default.fileExists(atPath: sidecar.path) {
+                    let quarantinedSidecar = URL(fileURLWithPath: quarantine.path + suffix)
+                    if (try? FileManager.default.moveItem(at: sidecar, to: quarantinedSidecar)) == nil {
+                        try? FileManager.default.removeItem(at: sidecar)
+                    }
+                }
+            }
             return try DatabaseQueue(path: databaseURL.path, configuration: configuration)
         }
     }

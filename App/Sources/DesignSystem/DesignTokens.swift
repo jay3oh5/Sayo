@@ -100,19 +100,19 @@ enum JotUI {
     enum TypeScale {
         // ROND stays 0 everywhere (the font's straight default) — dogfood verdict:
         // the rounded terminals read too soft; straight is the look.
-        static func display(grad: CGFloat = 0) -> Font { GTFont.flex(32, weight: 400, grad: grad) }
-        static func headline(grad: CGFloat = 0) -> Font { GTFont.flex(24, weight: 400, grad: grad) }
-        static func title(grad: CGFloat = 0) -> Font { GTFont.flex(16, weight: 500, grad: grad) }
+        static func display(grad: CGFloat = 0) -> Font { GTFont.flex(32, weight: 400, grad: grad, scalable: true) }
+        static func headline(grad: CGFloat = 0) -> Font { GTFont.flex(24, weight: 400, grad: grad, scalable: true) }
+        static func title(grad: CGFloat = 0) -> Font { GTFont.flex(16, weight: 500, grad: grad, scalable: true) }
         /// History transcripts (16/24).
-        static func bodyLarge(grad: CGFloat = 0) -> Font { GTFont.flex(16, weight: 400, grad: grad) }
-        static func body(grad: CGFloat = 0) -> Font { GTFont.flex(14, weight: 400, grad: grad) }
-        /// Pill status text.
-        static func label(grad: CGFloat = 0) -> Font { GTFont.flex(12, weight: 500, grad: grad) }
-        static func labelSmall(grad: CGFloat = 0) -> Font { GTFont.flex(11, weight: 500, grad: grad) }
+        static func bodyLarge(grad: CGFloat = 0) -> Font { GTFont.flex(16, weight: 400, grad: grad, scalable: true) }
+        static func body(grad: CGFloat = 0) -> Font { GTFont.flex(14, weight: 400, grad: grad, scalable: true) }
+        /// Pill status text (clamped slightly tighter for the 48pt capsule).
+        static func label(grad: CGFloat = 0) -> Font { GTFont.flex(12, weight: 500, grad: grad, scalable: true, maxScale: 1.2) }
+        static func labelSmall(grad: CGFloat = 0) -> Font { GTFont.flex(11, weight: 500, grad: grad, scalable: true, maxScale: 1.2) }
         /// Timers/stats — label + tabular figures (apply .monospacedDigit()).
-        static func numeric(grad: CGFloat = 0) -> Font { GTFont.flex(12, weight: 500, grad: grad).monospacedDigit() }
+        static func numeric(grad: CGFloat = 0) -> Font { GTFont.flex(12, weight: 500, grad: grad, scalable: true, maxScale: 1.15).monospacedDigit() }
         /// API key / endpoint fields.
-        static let code: Font = GTFont.sansCode(13, weight: 400)
+        static var code: Font { GTFont.sansCode(13, weight: 400, scalable: true) }
     }
 }
 
@@ -128,25 +128,93 @@ enum GTFont {
     static let flexPostScriptName = "GoogleSansFlex-Regular"
     static let codePostScriptName = "GoogleSansCode-Regular"
 
+    private struct CacheKey: Hashable {
+        let name: String
+        let sizeTenths: Int
+        let weightTenths: Int
+        let opszTenths: Int
+        let gradTenths: Int
+        let rondTenths: Int
+    }
+
+    private static let cacheLock = NSLock()
+    private static var fontCache: [CacheKey: Font] = [:]
+
+    /// Dynamic Type ratio relative to standard macOS body text (13pt).
+    private static func dynamicScale(maxScale: CGFloat) -> CGFloat {
+        let bodySize = NSFont.preferredFont(forTextStyle: .body).pointSize
+        let raw = bodySize / 13.0
+        return min(maxScale, max(0.9, raw))
+    }
+
     /// Google Sans Flex with explicit axes. opsz is FLOORED at 17: the low-opsz
     /// masters that size-tracking would select for 11–14pt UI text are deliberately
     /// chunkier and rounder for small print — flooring keeps every UI size on the
     /// straighter text master (dogfood + google-design.md "UI at opsz ~17").
     /// Pass grad +25 in dark mode to thicken strokes without layout shift.
-    static func flex(_ size: CGFloat, weight: CGFloat, grad: CGFloat = 0, rond: CGFloat = 0) -> Font {
-        variable(flexPostScriptName, size: size, variations: [
-            wght: weight,
-            opsz: min(max(size, 17), 144),
-            GRAD: grad,
-            ROND: rond,
-        ])
+    static func flex(
+        _ size: CGFloat,
+        weight: CGFloat,
+        grad: CGFloat = 0,
+        rond: CGFloat = 0,
+        scalable: Bool = false,
+        maxScale: CGFloat = 1.45
+    ) -> Font {
+        let scaled = scalable ? (size * dynamicScale(maxScale: maxScale)) : size
+        let opszValue = min(max(scaled, 17), 144)
+        return cachedVariable(
+            flexPostScriptName,
+            size: scaled,
+            weight: weight,
+            opsz: opszValue,
+            grad: grad,
+            rond: rond,
+            variations: [
+                wght: weight,
+                opsz: opszValue,
+                GRAD: grad,
+                ROND: rond,
+            ]
+        )
     }
 
-    static func sansCode(_ size: CGFloat, weight: CGFloat) -> Font {
-        variable(codePostScriptName, size: size, variations: [wght: weight])
+    static func sansCode(_ size: CGFloat, weight: CGFloat, scalable: Bool = false, maxScale: CGFloat = 1.45) -> Font {
+        let scaled = scalable ? (size * dynamicScale(maxScale: maxScale)) : size
+        return cachedVariable(
+            codePostScriptName,
+            size: scaled,
+            weight: weight,
+            opsz: 0,
+            grad: 0,
+            rond: 0,
+            variations: [wght: weight]
+        )
     }
 
-    private static func variable(_ postScriptName: String, size: CGFloat, variations: [UInt32: CGFloat]) -> Font {
+    private static func cachedVariable(
+        _ postScriptName: String,
+        size: CGFloat,
+        weight: CGFloat,
+        opsz: CGFloat,
+        grad: CGFloat,
+        rond: CGFloat,
+        variations: [UInt32: CGFloat]
+    ) -> Font {
+        let key = CacheKey(
+            name: postScriptName,
+            sizeTenths: Int((size * 10).rounded()),
+            weightTenths: Int((weight * 10).rounded()),
+            opszTenths: Int((opsz * 10).rounded()),
+            gradTenths: Int((grad * 10).rounded()),
+            rondTenths: Int((rond * 10).rounded())
+        )
+        cacheLock.lock()
+        if let cached = fontCache[key] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
         let axes = variations.reduce(into: [NSNumber: NSNumber]()) { dict, entry in
             dict[NSNumber(value: entry.key)] = NSNumber(value: Double(entry.value))
         }
@@ -156,7 +224,15 @@ enum GTFont {
         ]
         let descriptor = CTFontDescriptorCreateWithAttributes(attributes as CFDictionary)
         let ctFont = CTFontCreateWithFontDescriptor(descriptor, size, nil)
-        return Font(ctFont as NSFont)
+        let font = Font(ctFont as NSFont)
+
+        cacheLock.lock()
+        if fontCache.count > 256 {
+            fontCache.removeAll(keepingCapacity: true)
+        }
+        fontCache[key] = font
+        cacheLock.unlock()
+        return font
     }
 }
 

@@ -50,7 +50,7 @@ public final class AudioCaptureEngine: AudioCapturing {
     /// words are lost, so it must never happen on the critical path.
     private var prewarmedDevice: AudioDeviceID?
     private var isPrewarmed = false
-    public var prewarmed: Bool { isPrewarmed }
+    public var prewarmed: Bool { withStateLock { isPrewarmed } }
     private var hasTap = false
     /// Parked while stop() waits for the HAL's in-flight buffer to land.
     private var tailWaiter: CheckedContinuation<Void, Never>?
@@ -60,6 +60,10 @@ public final class AudioCaptureEngine: AudioCapturing {
     private var configObserver: NSObjectProtocol?
 
     private let queue = DispatchQueue(label: "com.ammaar.jot.audio.write", qos: .userInitiated)
+    /// Dedicated serial queue for AVAudioEngine graph lifecycle (prewarm, start,
+    /// teardown, config-change rebuild). Never shares `queue` so `stop()`'s write
+    /// drain cannot stall behind a Bluetooth rebuild, and never blocks `@MainActor`.
+    private let lifecycleQueue = DispatchQueue(label: "com.ammaar.jot.audio.lifecycle", qos: .userInitiated)
     private let stateLock = NSLock()
     private var framesWritten: Int64 = 0
     private var stopped = false
@@ -130,31 +134,51 @@ public final class AudioCaptureEngine: AudioCapturing {
     /// Build + prepare the capture graph during idle so the key press only pays
     /// engine.start(). Safe to call repeatedly; cheap when already warm.
     public func prewarm() {
-        guard !isPrewarmed else { return }
-        if let defaultDev = AudioDeviceQuery.defaultInputDevice(), AudioInputDevices.isBluetooth(id: defaultDev) {
-            Log.audio.info("prewarm skipped: default input device is Bluetooth (preserves A2DP audio quality)")
-            return
-        }
-        do {
-            try buildEngine(reason: "prewarm", start: false)
-            isPrewarmed = true
-            prewarmedDevice = AudioDeviceQuery.defaultInputDevice()
-        } catch {
-            // Prewarm is an optimization, never a failure mode — the session's
-            // own start() will build fresh and report any real problem.
-            Log.audio.info("prewarm skipped: \(String(describing: error), privacy: .public)")
-            tearDownEngine()
-            isPrewarmed = false
+        lifecycleQueue.sync {
+            guard !withStateLock({ isPrewarmed }) else { return }
+            if let defaultDev = AudioDeviceQuery.defaultInputDevice(), AudioInputDevices.isBluetooth(id: defaultDev) {
+                Log.audio.info("prewarm skipped: default input device is Bluetooth (preserves A2DP audio quality)")
+                return
+            }
+            do {
+                try buildEngine(reason: "prewarm", start: false)
+                let dev = AudioDeviceQuery.defaultInputDevice()
+                withStateLock {
+                    isPrewarmed = true
+                    prewarmedDevice = dev
+                }
+            } catch {
+                // Prewarm is an optimization, never a failure mode — the session's
+                // own start() will build fresh and report any real problem.
+                Log.audio.info("prewarm skipped: \(String(describing: error), privacy: .public)")
+                tearDownEngine()
+                withStateLock { isPrewarmed = false }
+            }
         }
     }
 
-    public func start(writingTo url: URL, pcmSink pcmSink0: (@Sendable (Data) -> Void)?) throws {
+    public func start(writingTo url: URL, pcmSink pcmSink0: (@Sendable (Data) -> Void)?) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            lifecycleQueue.async { [self] in
+                do {
+                    try self.startOnLifecycleQueue(writingTo: url, pcmSink: pcmSink0)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func startOnLifecycleQueue(writingTo url: URL, pcmSink pcmSink0: (@Sendable (Data) -> Void)?) throws {
         let startClock = DispatchTime.now()
+        let currentDevice = AudioDeviceQuery.defaultInputDevice()
         defer {
             let ms = Double(DispatchTime.now().uptimeNanoseconds - startClock.uptimeNanoseconds) / 1_000_000
+            let devName = (sessionDevice ?? currentDevice).flatMap(AudioInputDevices.name(of:)) ?? "unknown"
             // Engine-start cost is the gap where speech can be lost — never a
             // mystery: Bluetooth routes cost far more than the built-in mic.
-            Log.audio.info("capture start: \(ms, format: .fixed(precision: 1))ms on \(AudioInputDevices.currentDefaultName() ?? "unknown", privacy: .public)")
+            Log.audio.info("capture start: \(ms, format: .fixed(precision: 1))ms on \(devName, privacy: .public)")
         }
         stateLock.lock()
         pcmSink = pcmSink0
@@ -167,15 +191,20 @@ public final class AudioCaptureEngine: AudioCapturing {
         meteringDidRun = false
         writtenPeakDidRun = false
         firstBufferLogged = false
-        stateLock.unlock()
         startedClock = startClock
+        consecutiveWriteFailures = 0
+        writeFailureReported = false
+        let wasPrewarmed = isPrewarmed
+        let warmDevice = prewarmedDevice
+        isPrewarmed = false
+        stateLock.unlock()
 
-        writer = try CAFWriter(url: url, format: targetFormat)
-        sessionDevice = AudioDeviceQuery.defaultInputDevice()
+        let newWriter = try CAFWriter(url: url, format: targetFormat)
+        queue.sync { self.writer = newWriter }
+        sessionDevice = currentDevice
         rebuildCount = 0
         // Reuse the prepared graph unless the input device moved under us.
-        if isPrewarmed, let engine, prewarmedDevice == sessionDevice {
-            isPrewarmed = false
+        if wasPrewarmed, let engine, warmDevice == sessionDevice {
             do {
                 try engine.start()
                 observeConfigurationChanges(of: engine)
@@ -186,25 +215,25 @@ public final class AudioCaptureEngine: AudioCapturing {
                 tearDownEngine()
             }
         }
-        isPrewarmed = false
         try buildAndStartEngine(reason: "start")
     }
 
     public func stop() async -> AudioCaptureResult {
         let alreadyStopped = withStateLock { stopped }
 
-        if let configObserver {
-            NotificationCenter.default.removeObserver(configObserver)
-            self.configObserver = nil
-        }
         if !alreadyStopped {
-            // The tap only ever delivers WHOLE buffers (~104ms on this hardware),
-            // so tearing the engine down here discarded everything the HAL had
-            // accumulated since the last callback — measurably the tail of the
-            // user's last word, on every single recording (never-lose-words).
+            let isRunning = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                lifecycleQueue.async { [self] in
+                    if let configObserver = self.configObserver {
+                        NotificationCenter.default.removeObserver(configObserver)
+                        self.configObserver = nil
+                    }
+                    continuation.resume(returning: self.engine?.isRunning == true)
+                }
+            }
             // Wait for one more buffer to LAND: a signal, not a sleep, capped so
             // a dead engine can never stall finalize.
-            if engine?.isRunning == true {
+            if isRunning {
                 let before = withStateLock { framesWritten }
                 await awaitTailBuffer(timeoutSeconds: 0.16)
                 let recovered = withStateLock { framesWritten } - before
@@ -212,27 +241,34 @@ public final class AudioCaptureEngine: AudioCapturing {
                     Log.audio.info("tail drained: +\(Double(recovered) / self.targetFormat.sampleRate * 1000, format: .fixed(precision: 0))ms of speech that used to be discarded")
                 }
             }
-            tearDownEngine()
-            // Barrier on the write queue so every queued buffer lands before close.
-            queue.sync {}
-            // Only NOW refuse further buffers: setting this before the barrier is
-            // what made the barrier a no-op for the tail it was meant to save.
-            withStateLock { stopped = true; pcmSink = nil }
-            writer?.close()
+            // Mark stopped before teardown so any queued config-change rebuild exits immediately.
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                lifecycleQueue.async { [self] in
+                    self.tearDownEngine()
+                    continuation.resume()
+                }
+            }
+            // Async barrier on the write queue (never queue.sync on @MainActor)
+            // so every queued buffer lands before close.
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                queue.async { [self] in
+                    self.withStateLock {
+                        self.stopped = true
+                        self.pcmSink = nil
+                    }
+                    self.writer?.close()
+                    self.writer = nil
+                    continuation.resume()
+                }
+            }
         }
 
         let (frames, gaps, peak, writtenPeak, metered, written) = withStateLock {
             (framesWritten, gapMarkers, peakLevel, writtenPeakLevel, meteringDidRun, writtenPeakDidRun)
         }
-        // Migration evidence: gate on the tap peak, log both, flip only when real
-        // sessions say they agree. The 16kHz resample drops everything above 8kHz
-        // so they should track closely — but "should" is not how you move a
-        // threshold that discards recordings.
         if metered, written {
             Log.audio.info("peak tap=\(peak, format: .fixed(precision: 3)) written=\(writtenPeak, format: .fixed(precision: 3)) delta=\(writtenPeak - peak, format: .fixed(precision: 3))")
         }
-        // Tap metering blind (a format we could not read) but audio on disk: the
-        // written peak IS the measurement. Only with neither is loudness unknown.
         let effectivePeak = metered ? peak : writtenPeak
         return AudioCaptureResult(
             framesWritten: frames,
@@ -287,8 +323,14 @@ public final class AudioCaptureEngine: AudioCapturing {
     /// Tears down the capture graph immediately without waiting for tail audio.
     /// Used to cleanly discard prewarmed or cancelled capture graphs.
     public func cancel() {
-        tearDownEngine()
         withStateLock { stopped = true; pcmSink = nil }
+        lifecycleQueue.async { [weak self] in
+            self?.tearDownEngine()
+        }
+        queue.async { [weak self] in
+            self?.writer?.close()
+            self?.writer = nil
+        }
     }
 
     // MARK: - Engine plumbing
@@ -332,9 +374,11 @@ public final class AudioCaptureEngine: AudioCapturing {
         // Support up to 192kHz for 500ms (192000 * 0.5 = 96000 frames). Dynamic sizing ensures
         // high sample rate devices don't exceed buffer capacity and crash in AVAudioPCMBuffer.
         let inputCapacity = max(65536, AVAudioFrameCount(hwFormat.sampleRate * 0.5))
-        self.inputBufferPool = BufferPool(format: hwFormat, capacity: inputCapacity)
+        let inputPool = BufferPool(format: hwFormat, capacity: inputCapacity)
+        self.inputBufferPool = inputPool
         let outputCapacity = max(16384, AVAudioFrameCount(Double(inputCapacity) * ratio) + 64)
-        self.outputBufferPool = BufferPool(format: targetFormat, capacity: outputCapacity)
+        let outputPool = BufferPool(format: targetFormat, capacity: outputCapacity)
+        self.outputBufferPool = outputPool
 
         // NOTE: bufferSize is a REQUEST, and AVAudioNode documents the supported
         // range as [100, 400]ms — 1024 frames is silently clamped, so buffers
@@ -343,8 +387,17 @@ public final class AudioCaptureEngine: AudioCapturing {
         // watches this stream has ~100ms of resolution, no more.
         do {
             try ObjCException.execute {
+                // Capture pools and converter by value per-tap so a concurrent
+                // config-change rebuild can never race with the realtime audio
+                // callback or queued conversion blocks.
                 input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
-                    self?.ingest(buffer, hwRate: hwFormat.sampleRate)
+                    self?.ingest(
+                        buffer,
+                        hwRate: hwFormat.sampleRate,
+                        inputPool: inputPool,
+                        outputPool: outputPool,
+                        converter: converter
+                    )
                 }
             }
             hasTap = true
@@ -418,32 +471,27 @@ public final class AudioCaptureEngine: AudioCapturing {
         }
         engine = nil
         converter = nil
-        isPrewarmed = false
-        prewarmedDevice = nil
+        withStateLock {
+            isPrewarmed = false
+            prewarmedDevice = nil
+        }
     }
 
     private func handleConfigurationChange() {
-        stateLock.lock()
-        let isStopped = stopped
-        let frames = framesWritten
-        stateLock.unlock()
+        let (isStopped, frames) = withStateLock { (stopped, framesWritten) }
         guard !isStopped else { return }
 
-        // The notification means "the engine stopped because its configuration
-        // changed". If our engine is in fact still running (spurious/self-induced
-        // notification), there is nothing to rebuild.
-        if let engine, engine.isRunning {
-            Log.audio.debug("AudioCaptureEngine: config-change while engine still running — ignored")
-            return
-        }
-
-        queue.async { [weak self] in
+        lifecycleQueue.async { [weak self] in
             guard let self else { return }
             // stop() may have completed while this rebuild was queued (audit L2).
-            self.stateLock.lock()
-            let stoppedNow = self.stopped
-            self.stateLock.unlock()
-            guard !stoppedNow else { return }
+            guard !self.withStateLock({ self.stopped }) else { return }
+            // The notification means "the engine stopped because its configuration
+            // changed". If our engine is in fact still running (spurious/self-induced
+            // notification), there is nothing to rebuild.
+            if let engine = self.engine, engine.isRunning {
+                Log.audio.debug("AudioCaptureEngine: config-change while engine still running — ignored")
+                return
+            }
             self.rebuildCount += 1
             guard self.rebuildCount <= self.maxRebuildsPerSession else {
                 Log.audio.error("AudioCaptureEngine: rebuild circuit breaker tripped (\(self.rebuildCount)) — leaving engine down; captured audio is preserved")
@@ -456,12 +504,12 @@ public final class AudioCaptureEngine: AudioCapturing {
                 // Mic switched mid-recording (AirPods connected/died): mark the seam,
                 // continue on the new default, keep appending to the same CAF.
                 self.sessionDevice = newDefault
-                self.stateLock.lock()
-                self.gapMarkers.append(seam)
-                self.stateLock.unlock()
+                self.withStateLock { self.gapMarkers.append(seam) }
                 self.onDeviceChange?("Mic changed — kept recording")
                 Log.audio.warning("AudioCaptureEngine: input device changed at \(seam, format: .fixed(precision: 2))s — continuing on new default")
             } else {
+                // Record a seam on same-device codec renegotiation too so gaps are tracked.
+                self.withStateLock { self.gapMarkers.append(seam) }
                 Log.audio.info("AudioCaptureEngine: config change on same device — rebuilding")
             }
             do {
@@ -494,15 +542,21 @@ public final class AudioCaptureEngine: AudioCapturing {
         return Data(bytes: channel[0], count: Int(buffer.frameLength) * 2)
     }
 
-    private func ingest(_ buffer: AVAudioPCMBuffer, hwRate: Double) {
-        guard let inputBufferPool = self.inputBufferPool, let copiedBuffer = inputBufferPool.acquire() else { return }
-        
+    private func ingest(
+        _ buffer: AVAudioPCMBuffer,
+        hwRate: Double,
+        inputPool: BufferPool,
+        outputPool: BufferPool,
+        converter: AVAudioConverter
+    ) {
+        guard let copiedBuffer = inputPool.acquire() else { return }
+
         guard buffer.frameLength <= copiedBuffer.frameCapacity else {
-            inputBufferPool.release(copiedBuffer)
+            inputPool.release(copiedBuffer)
             Log.audio.error("AudioCaptureEngine: incoming buffer frameLength (\(buffer.frameLength)) exceeds pool capacity (\(copiedBuffer.frameCapacity))")
             return
         }
-        
+
         copiedBuffer.frameLength = buffer.frameLength
         let srcLists = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buffer.audioBufferList))
         let dstLists = UnsafeMutableAudioBufferListPointer(copiedBuffer.mutableAudioBufferList)
@@ -512,27 +566,24 @@ public final class AudioCaptureEngine: AudioCapturing {
                 memcpy(dstData, srcData, bytesToCopy)
             }
         }
-        
+
         queue.async { [weak self] in
+            defer { inputPool.release(copiedBuffer) }
             guard let self else { return }
-            defer { self.inputBufferPool?.release(copiedBuffer) }
-            
+
             self.logFirstBufferIfNeeded(copiedBuffer)
             self.meterLevel(of: copiedBuffer)
-            
-            guard let converter = self.converter, let writer = self.writer else { return }
-            self.stateLock.lock()
-            let isStopped = self.stopped
-            self.stateLock.unlock()
+
+            guard let writer = self.writer else { return }
+            let isStopped = self.withStateLock { self.stopped }
             guard !isStopped else { return }
 
-            guard let outputBufferPool = self.outputBufferPool, let out = outputBufferPool.acquire() else { return }
-            defer { self.outputBufferPool?.release(out) }
-            
+            guard let out = outputPool.acquire() else { return }
+            defer { outputPool.release(out) }
+
             let ratio = self.targetFormat.sampleRate / hwRate
             _ = AVAudioFrameCount(Double(copiedBuffer.frameLength) * ratio) + 64
-            // Though out has larger frameCapacity, we reset its frameLength before writing
-            out.frameLength = 0 
+            out.frameLength = 0
 
             var fed = false
             var error: NSError?
@@ -621,13 +672,11 @@ public final class AudioCaptureEngine: AudioCapturing {
             return rms
         }
         if let ints = buffer.int16ChannelData?[0] {
-            var sumSq: Float = 0
-            let scale: Float = 1.0 / 32_768.0
-            for i in 0..<count {
-                let val = Float(ints[i]) * scale
-                sumSq += val * val
-            }
-            return sqrt(sumSq / Float(count))
+            var floats = [Float](repeating: 0, count: count)
+            vDSP_vflt16(ints, 1, &floats, 1, vDSP_Length(count))
+            var rms: Float = 0
+            vDSP_rmsqv(floats, 1, &rms, vDSP_Length(count))
+            return rms / 32_768.0
         }
         return nil
     }

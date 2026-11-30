@@ -33,28 +33,40 @@ final class StatusItemController: NSObject {
     private let onPasteLast: () -> Void
     private let onOpenSettings: () -> Void
     private let onStartHandsFree: () -> Void
+    private let onStopHandsFree: () -> Void
     private let onOpenAbout: () -> Void
+    private let isRecordingProvider: () -> Bool
+    private let canPasteLastProvider: () -> Bool
     private var animationTimer: Timer?
     private var frameIndex = 0
     private var state: VisualState = .idle
+    private var baseStatusText = "Starting up…"
 
     init(
         onOpenHistory: @escaping () -> Void,
         onPasteLast: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
         onStartHandsFree: @escaping () -> Void,
-        onOpenAbout: @escaping () -> Void
+        onStopHandsFree: @escaping () -> Void,
+        onOpenAbout: @escaping () -> Void,
+        isRecording: @escaping () -> Bool,
+        canPasteLast: @escaping () -> Bool
     ) {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         self.onOpenHistory = onOpenHistory
         self.onPasteLast = onPasteLast
         self.onOpenSettings = onOpenSettings
         self.onStartHandsFree = onStartHandsFree
+        self.onStopHandsFree = onStopHandsFree
         self.onOpenAbout = onOpenAbout
+        self.isRecordingProvider = isRecording
+        self.canPasteLastProvider = canPasteLast
         super.init()
 
-        statusItem.button?.image = Self.glyph(barHeights: Self.idleBars, dimmed: false)
-        statusItem.button?.toolTip = "Sayo"
+        statusItem.button?.image = Self.idleGlyph
+        statusItem.button?.toolTip = "Sayo — Ready"
+        statusItem.button?.setAccessibilityLabel("Sayo")
+        statusItem.button?.setAccessibilityValue("Ready")
         statusItem.menu = makeMenu()
     }
 
@@ -65,38 +77,59 @@ final class StatusItemController: NSObject {
         animationTimer = nil
         frameIndex = 0
 
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         switch newState {
         case .idle:
-            statusItem.button?.image = Self.glyph(barHeights: Self.idleBars, dimmed: false)
+            statusItem.button?.image = Self.idleGlyph
+            statusItem.button?.toolTip = "Sayo — Ready"
+            statusItem.button?.setAccessibilityValue("Ready")
             grantAccessibilityItem?.isHidden = true
         case .attention:
-            statusItem.button?.image = Self.glyph(barHeights: Self.idleBars, dimmed: true)
+            statusItem.button?.image = Self.attentionGlyph
+            statusItem.button?.toolTip = "Sayo — Attention needed"
+            statusItem.button?.setAccessibilityValue("Attention needed")
             grantAccessibilityItem?.isHidden = AXIsProcessTrusted()
-        case .listening, .processing:
+        case .listening:
             grantAccessibilityItem?.isHidden = true
-            let interval = newState == .listening ? 0.12 : 0.25
-            animationTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-                self?.tickAnimation()
+            statusItem.button?.toolTip = "Sayo — Listening"
+            statusItem.button?.setAccessibilityValue("Listening")
+            if reduceMotion {
+                statusItem.button?.image = Self.listeningGlyphs[0]
+            } else {
+                animationTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
+                    self?.tickAnimation()
+                }
+                tickAnimation()
             }
-            tickAnimation()
+        case .processing:
+            grantAccessibilityItem?.isHidden = true
+            statusItem.button?.toolTip = "Sayo — Processing"
+            statusItem.button?.setAccessibilityValue("Processing")
+            if reduceMotion {
+                statusItem.button?.image = Self.processingGlyphs[0]
+            } else {
+                animationTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                    self?.tickAnimation()
+                }
+                tickAnimation()
+            }
         }
+        refreshStatusLineTitle()
     }
 
     private func tickAnimation() {
         frameIndex += 1
-        let heights: [CGFloat]
         switch state {
         case .listening:
-            heights = Self.listeningFrames[frameIndex % Self.listeningFrames.count]
+            statusItem.button?.image = Self.listeningGlyphs[frameIndex % Self.listeningGlyphs.count]
         case .processing:
-            heights = Self.processingFrames[frameIndex % Self.processingFrames.count]
+            statusItem.button?.image = Self.processingGlyphs[frameIndex % Self.processingGlyphs.count]
         default:
-            heights = Self.idleBars
+            statusItem.button?.image = Self.idleGlyph
         }
-        statusItem.button?.image = Self.glyph(barHeights: heights, dimmed: false)
     }
 
-    // MARK: - Glyph drawing (original mark: pill outline + 3 waveform bars)
+    // MARK: - Pre-rendered template glyphs (original mark: pill outline + 3 waveform bars)
 
     private static let idleBars: [CGFloat] = [3.5, 6, 3.5]
     private static let listeningFrames: [[CGFloat]] = [
@@ -105,6 +138,11 @@ final class StatusItemController: NSObject {
     private static let processingFrames: [[CGFloat]] = [
         [6, 4, 4], [4, 6, 4], [4, 4, 6], [4, 6, 4],
     ]
+
+    private static let idleGlyph: NSImage = glyph(barHeights: idleBars, dimmed: false)
+    private static let attentionGlyph: NSImage = glyph(barHeights: idleBars, dimmed: true)
+    private static let listeningGlyphs: [NSImage] = listeningFrames.map { glyph(barHeights: $0, dimmed: false) }
+    private static let processingGlyphs: [NSImage] = processingFrames.map { glyph(barHeights: $0, dimmed: false) }
 
     private static func glyph(barHeights: [CGFloat], dimmed: Bool) -> NSImage {
         let size = NSSize(width: 18, height: 18)
@@ -138,13 +176,29 @@ final class StatusItemController: NSObject {
 
     private var statusLine: NSMenuItem?
     private var grantAccessibilityItem: NSMenuItem?
+    private var handsFreeItem: NSMenuItem?
+    private var pasteLastItem: NSMenuItem?
 
     func setStatusLine(_ text: String) {
-        statusLine?.title = text
+        baseStatusText = text
+        refreshStatusLineTitle()
+    }
+
+    private func refreshStatusLineTitle() {
+        switch state {
+        case .listening:
+            statusLine?.title = "Listening…"
+        case .processing:
+            statusLine?.title = "Transcribing…"
+        case .idle, .attention:
+            statusLine?.title = baseStatusText
+        }
     }
 
     private func makeMenu() -> NSMenu {
         let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = self
 
         let status = NSMenuItem(title: "Starting up…", action: nil, keyEquivalent: "")
         status.isEnabled = false
@@ -163,12 +217,14 @@ final class StatusItemController: NSObject {
 
         menu.addItem(.separator())
 
-        let handsFree = NSMenuItem(title: "Start Hands-Free Dictation", action: #selector(startHandsFree), keyEquivalent: "")
+        let handsFree = NSMenuItem(title: "Start Hands-Free Dictation", action: #selector(toggleHandsFree), keyEquivalent: "")
         handsFree.target = self
+        handsFreeItem = handsFree
         menu.addItem(handsFree)
 
         let pasteLast = NSMenuItem(title: "Paste Last Transcript", action: #selector(pasteLastTranscript), keyEquivalent: "")
         pasteLast.target = self
+        pasteLastItem = pasteLast
         menu.addItem(pasteLast)
 
         let history = NSMenuItem(title: "History…", action: #selector(openHistory), keyEquivalent: "")
@@ -177,7 +233,7 @@ final class StatusItemController: NSObject {
 
         menu.addItem(.separator())
 
-        // Which mic Jot hears through — moves the SYSTEM default input, exactly
+        // Which mic Sayo hears through — moves the SYSTEM default input, exactly
         // like Control Center, so AirPods vs built-in is one click (dogfood).
         let micItem = NSMenuItem(title: "Microphone", action: nil, keyEquivalent: "")
         let micMenu = NSMenu(title: "Microphone")
@@ -209,8 +265,12 @@ final class StatusItemController: NSObject {
         onOpenSettings()
     }
 
-    @objc private func startHandsFree() {
-        onStartHandsFree()
+    @objc private func toggleHandsFree() {
+        if isRecordingProvider() {
+            onStopHandsFree()
+        } else {
+            onStartHandsFree()
+        }
     }
 
     @objc private func pasteLastTranscript() {
@@ -241,9 +301,16 @@ final class StatusItemController: NSObject {
 }
 
 extension StatusItemController: NSMenuDelegate {
-    /// Rebuild the Microphone submenu each open — devices come and go
-    /// (AirPods connect, headsets unplug) and the checkmark must be live.
+    /// Validate dynamic main-menu items and rebuild the Microphone submenu each open.
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === statusItem.menu {
+            refreshStatusLineTitle()
+            let recording = isRecordingProvider()
+            handsFreeItem?.title = recording ? "Stop Dictation" : "Start Hands-Free Dictation"
+            handsFreeItem?.isEnabled = recording || state != .processing
+            pasteLastItem?.isEnabled = canPasteLastProvider()
+            return
+        }
         guard menu.title == "Microphone" else { return }
         menu.removeAllItems()
         let settings = SettingsStore()

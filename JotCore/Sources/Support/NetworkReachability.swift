@@ -21,14 +21,27 @@ public enum NetworkReachability {
     public static func probablyOnline(timeout: TimeInterval = 1.0) -> Bool {
         let monitor = NWPathMonitor()
         let semaphore = DispatchSemaphore(value: 0)
+        let lock = NSLock()
         var satisfied = false
+        var signaled = false
         monitor.pathUpdateHandler = { path in
-            satisfied = path.status == .satisfied
-            semaphore.signal()
+            lock.lock()
+            let shouldSignal = !signaled
+            if shouldSignal {
+                satisfied = path.status == .satisfied
+                signaled = true
+            }
+            lock.unlock()
+            if shouldSignal {
+                semaphore.signal()
+            }
         }
         monitor.start(queue: DispatchQueue(label: "com.ammaar.jot.reachability"))
         _ = semaphore.wait(timeout: .now() + timeout)
         monitor.cancel()
-        return satisfied
+        lock.lock()
+        let result = satisfied
+        lock.unlock()
+        return result
     }
 }

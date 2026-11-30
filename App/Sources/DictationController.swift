@@ -40,13 +40,29 @@ final class DictationController {
     private var sessionStartedAt: Date?
     private var elapsedTimer: Timer?
     private var slowTimer: Timer?
+    private var retentionTimer: Timer?
     private var dismissTask: Task<Void, Never>?
     private var accessibilityPollTimer: Timer?
     private var didPromptAccessibilityThisSession = false
     private var previousSystemDeviceUID: String?
+    private var notificationTokens: [NSObjectProtocol] = []
+    private var workspaceTokens: [NSObjectProtocol] = []
+    private var micReassertTimestamps: [Date] = []
+    private var pendingHandsFreeEarcon = false
 
     var onStatusChange: ((String) -> Void)?
     var onStatusItemState: ((StatusItemController.VisualState) -> Void)?
+
+    var isRecording: Bool {
+        switch coordinator.state {
+        case .warming, .recording: return true
+        default: return false
+        }
+    }
+
+    var canPasteLast: Bool {
+        lastTranscriptForPaste() != nil
+    }
 
     /// Builds a live session, or nil — which is the normal answer, since live is
     /// experimental and off by default.
@@ -118,6 +134,17 @@ final class DictationController {
 
     deinit {
         accessibilityPollTimer?.invalidate()
+        elapsedTimer?.invalidate()
+        slowTimer?.invalidate()
+        retentionTimer?.invalidate()
+        dismissTask?.cancel()
+        correctionDeferral?.cancel()
+        for token in notificationTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        for token in workspaceTokens {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
         if let previousUID = previousSystemDeviceUID {
             if SettingsStore().restoreMicAfterDictation {
                 AudioInputDevices.setDefault(uid: previousUID)
@@ -132,10 +159,10 @@ final class DictationController {
         }
         guard let currentUID = AudioInputDevices.currentDefaultUID() else { return }
         if currentUID != preferredUID {
-            if AudioInputDevices.device(forUID: preferredUID) != nil {
+            if let deviceID = AudioInputDevices.id(for: preferredUID) {
                 Log.audio.info("Dictation starting — switching input to preferred mic: \(preferredUID, privacy: .public)")
                 previousSystemDeviceUID = currentUID
-                AudioInputDevices.setDefault(uid: preferredUID)
+                AudioInputDevices.setDefault(id: deviceID)
             } else {
                 Log.audio.warning("Preferred mic \(preferredUID, privacy: .public) disconnected — using system default")
             }
@@ -185,26 +212,26 @@ final class DictationController {
             }
         }
 
-        NotificationCenter.default.addObserver(forName: .pillStopTapped, object: nil, queue: .main) { [weak self] _ in
+        notificationTokens.append(NotificationCenter.default.addObserver(forName: .pillStopTapped, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 self?.coordinator.handle(.finalize)
             }
-        }
-        NotificationCenter.default.addObserver(forName: .pillDotTapped, object: nil, queue: .main) { [weak self] _ in
+        })
+        notificationTokens.append(NotificationCenter.default.addObserver(forName: .pillDotTapped, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 self?.startHandsFree()
             }
-        }
+        })
         // Settings must take effect the moment they're flipped — not on the next
         // unrelated pill transition (dogfood: resting-dot toggle "didn't work").
-        NotificationCenter.default.addObserver(forName: .gtSettingDidChange, object: nil, queue: .main) { [weak self] note in
+        notificationTokens.append(NotificationCenter.default.addObserver(forName: .gtSettingDidChange, object: nil, queue: .main) { [weak self] note in
             Task { @MainActor in
                 self?.applySettingChange(key: note.object as? String)
             }
-        }
+        })
         // Auto-degrade must never be silent: the user's next dictations arrive
         // verbatim, and they deserve to know why and where to turn it back on.
-        NotificationCenter.default.addObserver(forName: .gtSmartFormattingAutoDegraded, object: nil, queue: .main) { [weak self] _ in
+        notificationTokens.append(NotificationCenter.default.addObserver(forName: .gtSmartFormattingAutoDegraded, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 // Deferred: this fires MID-SESSION (inside the cleanup call) and a
                 // direct notice would be stomped by the session's own transitions.
@@ -217,13 +244,13 @@ final class DictationController {
                     : "Re-enable it in Settings → Dictation."
                 self?.showBackgroundNotice("Turned off tone matching — the second model kept misfiring. \(tail)", for: 5.0, sound: nil)
             }
-        }
+        })
 
         // A prewarmed graph is bound to the device it was built for — rebuild it
         // the moment the input moves, so the first dictation on new AirPods is
         // as fast as the last one on the old mic.
         AudioInputDevices.startMonitoringDefaultChanges()
-        NotificationCenter.default.addObserver(forName: .jotDefaultInputChanged, object: nil, queue: .main) { [weak self] _ in
+        notificationTokens.append(NotificationCenter.default.addObserver(forName: .jotDefaultInputChanged, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 let settings = SettingsStore()
@@ -231,33 +258,57 @@ final class DictationController {
                    !preferredUID.isEmpty,
                    let currentUID = AudioInputDevices.currentDefaultUID(),
                    currentUID != preferredUID,
-                   AudioInputDevices.device(forUID: preferredUID) != nil {
-                    Log.audio.info("default input changed to \(currentUID, privacy: .public) — re-asserting preferred mic \(preferredUID, privacy: .public)")
-                    AudioInputDevices.setDefault(uid: preferredUID)
-                    return
+                   let preferredID = AudioInputDevices.id(for: preferredUID) {
+                    // Circuit breaker: if another app or the OS keeps switching the
+                    // default input, back off instead of fighting in an infinite loop.
+                    let now = Date()
+                    self.micReassertTimestamps.removeAll { now.timeIntervalSince($0) > 5.0 }
+                    if self.micReassertTimestamps.count < 3 {
+                        self.micReassertTimestamps.append(now)
+                        Log.audio.info("default input changed to \(currentUID, privacy: .public) — re-asserting preferred mic \(preferredUID, privacy: .public)")
+                        AudioInputDevices.setDefault(id: preferredID)
+                        return
+                    } else {
+                        Log.audio.warning("default input fighting detected — pausing preferred-mic re-assertion for 5s")
+                    }
                 }
                 Log.audio.info("default input changed — refreshing the warm capture graph")
                 self.warmEngines.refresh()
             }
-        }
+        })
 
         bind()
         startHistoryServices()
 
-        // F15: finalize gracefully when the Mac sleeps mid-recording (audit L1).
-        NSWorkspace.shared.notificationCenter.addObserver(
+        // F15: finalize gracefully when the Mac sleeps mid-recording (audit L1),
+        // skipping the 220ms trailing capture delay so the CAF flushes before sleep.
+        workspaceTokens.append(NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if case .recording = self.coordinator.state {
-                    Log.session.info("system sleeping — finalizing active dictation")
-                    self.coordinator.handle(.finalize)
+                    Log.session.info("system sleeping — finalizing active dictation immediately")
+                    self.coordinator.finalizeForSleep()
                 }
             }
-        }
+        })
 
-        NotificationCenter.default.addObserver(
+        // Rebuild prewarmed audio graph, re-enable any tap disabled across sleep,
+        // and reset Electron/Chromium AX wake cache on system wake.
+        workspaceTokens.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                Log.session.info("system woke — refreshing audio graph, event tap, and accessibility cache")
+                self.warmEngines.refresh()
+                self.engine.ensureEnabled()
+                AccessibilityWaker.reset()
+            }
+        })
+
+        notificationTokens.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -266,10 +317,11 @@ final class DictationController {
                     self.activateEngine()
                 }
             }
-        }
+        })
 
         // Retention shouldn't depend on relaunches (audit L11): purge every 6h.
-        Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { _ in
+        retentionTimer?.invalidate()
+        retentionTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { _ in
             Task.detached(priority: .utility) {
                 RetentionPolicy().purgeExpiredAudio()
             }
@@ -603,12 +655,22 @@ final class DictationController {
             return
         }
         prepareMicrophoneForDictation()
+        pendingHandsFreeEarcon = true
         let accepted = coordinator.handle(.begin)
         if accepted {
             coordinator.handle(.lockIn)
         } else {
+            pendingHandsFreeEarcon = false
             restoreMicrophoneAfterDictationIfNeeded()
         }
+    }
+
+    func stopHandsFree() {
+        coordinator.handle(.finalize)
+    }
+
+    func showURLAutomationBlockedNotice() {
+        showNotice("URL automation is off — enable it in Settings → Advanced", for: 4.5, sound: nil)
     }
 
     /// Cmd-Q mid-recording must not strand the words until next launch —
@@ -617,13 +679,23 @@ final class DictationController {
     func prepareForTermination() {
         if case .recording = coordinator.state {
             Log.session.info("terminating — finalizing active dictation")
-            coordinator.handle(.finalize)
+            coordinator.finalizeForSleep()
         }
         restoreMicrophoneAfterDictationIfNeeded()
     }
 
+    private func lastTranscriptForPaste() -> String? {
+        if let recent = coordinator.lastResult, !recent.isEmpty {
+            return recent
+        }
+        if let record = historyStore?.records(limit: 10).first(where: { !$0.displayText.isEmpty }) {
+            return record.displayText
+        }
+        return nil
+    }
+
     func pasteLastTranscript() {
-        guard let text = coordinator.lastResult else {
+        guard let text = lastTranscriptForPaste() else {
             // A silent no-op reads as a broken menu item.
             showNotice("Nothing to paste yet — dictate something first", for: 2.5, sound: nil)
             return
@@ -665,7 +737,7 @@ final class DictationController {
         coordinator.$micLevel
             .receive(on: DispatchQueue.main)
             .sink { [weak self] level in
-                self?.hud.model.level = level
+                self?.hud.model.updateLevel(level)
             }
             .store(in: &cancellables)
 
@@ -695,15 +767,16 @@ final class DictationController {
             }
             .store(in: &cancellables)
 
-        coordinator.$correctedTranscript
+        coordinator.$liveCorrection
+            .compactMap { $0 }
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] text in
-                guard let self, !text.isEmpty else { return }
-                self.hud.model.corrected = text
-                self.hud.model.correction = self.coordinator.correctionSegments
+            .sink { [weak self] correction in
+                guard let self, !correction.text.isEmpty else { return }
+                self.hud.model.corrected = correction.text
+                self.hud.model.correction = correction.segments
                 // An edit needs longer on screen than a plain swap: the marked
                 // words have to be readable before they collapse.
-                let hold = self.coordinator.correctionSegments.isEmpty
+                let hold = correction.segments.isEmpty
                     ? Self.correctionHold
                     : CorrectionView.total + 0.35
                 self.correctionHoldUntil = Date().addingTimeInterval(hold)
@@ -740,6 +813,7 @@ final class DictationController {
 
         switch state {
         case .idle:
+            pendingHandsFreeEarcon = false
             setPill(.idleDot)
             onStatusItemState?(.idle)
 
@@ -748,16 +822,19 @@ final class DictationController {
             correctionDeferral = nil
             correctionHoldUntil = .distantPast
             sessionStartedAt = Date()
-            earcons.play(.start)
+            // Hands-free starts straight into a locked session — play the lock
+            // earcon once instead of firing .start followed immediately by .lock.
+            earcons.play(pendingHandsFreeEarcon ? .lock : .start)
             hud.repositionToActiveScreen() // follow the dictation display (audit L14)
-            setPill(.listening(locked: false))
+            setPill(.listening(locked: pendingHandsFreeEarcon))
             startElapsedTimer()
             onStatusItemState?(.listening)
 
         case .recording(let locked):
-            if case .recording(false) = previousState, locked {
+            if case .recording(false) = previousState, locked, !pendingHandsFreeEarcon {
                 earcons.play(.lock)
             }
+            pendingHandsFreeEarcon = false
             setPill(.listening(locked: locked))
             onStatusItemState?(.listening)
 
@@ -773,6 +850,7 @@ final class DictationController {
             onStatusItemState?(.processing)
 
         case .done(let outcome):
+            pendingHandsFreeEarcon = false
             restoreMicrophoneAfterDictationIfNeeded()
             clearSlowTimer()
             onStatusItemState?(.idle)
@@ -794,6 +872,7 @@ final class DictationController {
             }
 
         case .cancelled:
+            pendingHandsFreeEarcon = false
             restoreMicrophoneAfterDictationIfNeeded()
             clearSlowTimer()
             stopElapsedTimer()
@@ -806,6 +885,7 @@ final class DictationController {
             setPill(.idleDot)
 
         case .failed(let failure):
+            pendingHandsFreeEarcon = false
             restoreMicrophoneAfterDictationIfNeeded()
             clearSlowTimer()
             stopElapsedTimer()

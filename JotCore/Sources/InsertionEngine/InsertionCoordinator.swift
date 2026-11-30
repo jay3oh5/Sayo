@@ -58,6 +58,9 @@ public struct InsertionCoordinator: TextInserting {
             // Same treatment as the frontmost-changed guard: chip, never blind.
             paster.copyOnly(text)
             return .frontmostChanged
+        case .secureField:
+            Log.insertion.warning("AXInserter: focused element is a secure field — refusing (text in History only)")
+            return .blockedSecureField
         case .notPossible:
             break
         }

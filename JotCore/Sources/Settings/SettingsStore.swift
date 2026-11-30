@@ -44,13 +44,38 @@ public struct SettingsStore: Sendable {
     /// Single source of truth for endpoint-override validity — the Settings UI
     /// warning and the effective config MUST use the same predicate, or one of
     /// them lies about which endpoint is in use.
+    ///
+    /// Security: enforces HTTPS for remote hosts (never sending API keys or
+    /// voice recordings in cleartext), allows plain HTTP only for local
+    /// loopback proxies, and rejects hostless URLs or embedded credentials.
     public static func usableEndpointURL(_ raw: String?) -> URL? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
-              let url = URL(string: raw),
-              let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) else {
+              let components = URLComponents(string: raw),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(), !host.isEmpty,
+              components.user == nil, components.password == nil,
+              let url = components.url else {
             return nil
         }
-        return url
+        if scheme == "https" {
+            return url
+        }
+        if scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "::1") {
+            return url
+        }
+        return nil
+    }
+
+    /// True when an active endpoint override points to a host other than Google's
+    /// default Gemini API host — surfaced clearly in Settings so the user knows
+    /// where their API key and voice recordings are being sent.
+    public var hasCustomEndpointOverride: Bool {
+        guard let custom = Self.usableEndpointURL(endpointOverride),
+              let customHost = custom.host?.lowercased() else {
+            return false
+        }
+        let defaultHost = GeminiConfig().endpoint.host?.lowercased()
+        return customHost != defaultHost
     }
 
     /// True once the user finished onboarding — a deliberate "I'll add it later"
@@ -263,6 +288,17 @@ public struct SettingsStore: Sendable {
 
     public func setCleanupModelOverride(_ raw: String?) {
         Self.set(raw, forKey: "cleanupModelOverride")
+    }
+
+    /// Opt-in gate for external URL schemes (`sayo://start-hands-free`) that can
+    /// start microphone recording without a local keypress. Off by default so an
+    /// untrusted webpage or app cannot silently activate the microphone.
+    public var allowURLAutomation: Bool {
+        Self.defaults.bool(forKey: "allowURLAutomation")
+    }
+
+    public func setAllowURLAutomation(_ enabled: Bool) {
+        Self.set(enabled, forKey: "allowURLAutomation")
     }
 
     /// Days to keep audio files (transcripts are kept until deleted). 0 = forever.

@@ -44,6 +44,7 @@ struct GeminiSweep: ViewModifier {
 
     private static let duration: TimeInterval = 1.5
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var phase: CGFloat = 1.4      // background-position: 140%
     @State private var sweeping = false
 
@@ -77,10 +78,9 @@ struct GeminiSweep: ViewModifier {
     }
 
     private func run() {
-        // Respect the system setting, exactly as the site respects
-        // prefers-reduced-motion: the correction still lands, it just does not
-        // travel.
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+        // Respect the system setting reactively: the correction still lands,
+        // it just does not travel.
+        guard !reduceMotion else {
             sweeping = false
             return
         }

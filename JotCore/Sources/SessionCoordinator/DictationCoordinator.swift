@@ -124,6 +124,21 @@ public final class DictationCoordinator: ObservableObject {
     /// dictation cannot show the previous one's tail.
     @Published public private(set) var partialTranscript: String = ""
     private var partialPump: Task<Void, Never>?
+    /// Atomic payload published when live transcription finalizes a sentence,
+    /// carrying both text and diff segments together so async UI observers never
+    /// race with `session = nil` clearing `correctionSegments`.
+    public struct LiveCorrection: Equatable, Sendable {
+        public let text: String
+        public let segments: [TranscriptDiff.Segment]
+
+        public init(text: String, segments: [TranscriptDiff.Segment]) {
+            self.text = text
+            self.segments = segments
+        }
+    }
+
+    @Published public private(set) var liveCorrection: LiveCorrection?
+
     /// Set once, at the instant the model's finished answer replaces the running
     /// guess. The HUD sweeps on it. Distinct from `partialTranscript` because the
     /// sweep must fire on the CORRECTION, not on every revision — the interim
@@ -306,6 +321,7 @@ public final class DictationCoordinator: ObservableObject {
         }
         state = .idle
         coachingHint = nil
+        liveCorrection = nil
         pendingLockIn = false // never inherit a stale latch from a dead session
         apply(.hotkeyBegin)
 
@@ -357,7 +373,7 @@ public final class DictationCoordinator: ObservableObject {
             // mode), and the pill cannot paint until this function returns —
             // the key press must be acknowledged instantly (dogfood).
             Task { @MainActor [weak self] in
-                self?.startCaptureIfStillWarming(capture, sessionID: id, folder: folder)
+                await self?.startCaptureIfStillWarming(capture, sessionID: id, folder: folder)
             }
             return true
         } catch {
@@ -370,10 +386,10 @@ public final class DictationCoordinator: ObservableObject {
         }
     }
 
-    /// The deferred half of beginSession. The session may already be gone by
-    /// the time this runs (Esc during warming, a blip release) — starting the
-    /// mic for a dead session would record with no session to own the audio.
-    private func startCaptureIfStillWarming(_ capture: AudioCapturing, sessionID: UUID, folder: URL) {
+    /// The deferred half of beginSession. Runs `capture.start` asynchronously off
+    /// `@MainActor` so Bluetooth/cold HAL startup never stalls pill first-paint,
+    /// earcons, or hotkey cancellation. Re-checks session ownership after `await`.
+    private func startCaptureIfStillWarming(_ capture: AudioCapturing, sessionID: UUID, folder: URL) async {
         guard session?.id == sessionID, self.capture === capture, state == .warming else {
             Log.audio.info("engine start skipped — session moved on before the mic came up")
             return
@@ -388,18 +404,10 @@ public final class DictationCoordinator: ObservableObject {
             var sink: (@Sendable (Data) -> Void)?
             if let live {
                 sink = { [weak live] pcm in live?.enqueue(pcm) }
-                // Deliberately not awaited. Key-down must not wait on a socket —
-                // a slow handshake would delay the mic, which is the one thing
-                // that actually loses words. Audio accumulates in the ring
-                // meanwhile, and a handshake that never lands simply means
-                // finish() returns nil and the upload runs as it always has.
                 partialPump?.cancel()
                 partialPump = Task { [weak self] in
                     for await text in live.partials {
                         guard let self else { return }
-                        // Late partials from a session the user already ended
-                        // must not paint over the next one — same stale-session
-                        // guard the transcript completion paths use.
                         guard self.session?.id == sessionID else { return }
                         self.lastInterim = text
                         self.partialTranscript = text
@@ -408,11 +416,19 @@ public final class DictationCoordinator: ObservableObject {
                 Task { [weak self] in
                     do { try await live.begin() } catch {
                         Log.transcription.info("live session did not open (\(error)) — this dictation uploads instead")
-                        await MainActor.run { self?.liveActiveForSession = false }
+                        await MainActor.run {
+                            guard self?.session?.id == sessionID else { return }
+                            self?.liveActiveForSession = false
+                        }
                     }
                 }
             }
-            try capture.start(writingTo: FileLayout.audioCAF(in: folder), pcmSink: sink)
+            try await capture.start(writingTo: FileLayout.audioCAF(in: folder), pcmSink: sink)
+            guard session?.id == sessionID, self.capture === capture, state == .warming else {
+                Log.audio.info("capture started after session moved on — cancelling orphaned capture")
+                capture.cancel()
+                return
+            }
             apply(.engineStarted)
             if pendingLockIn {
                 pendingLockIn = false
@@ -420,15 +436,14 @@ public final class DictationCoordinator: ObservableObject {
             }
             startCapTimers()
         } catch {
+            guard session?.id == sessionID, self.capture === capture else {
+                capture.cancel()
+                return
+            }
             Log.audio.error("audio engine failed to start: \(error)")
-            // Honest failure taxonomy: "Mic didn't start" is wrong advice on a
-            // Mac with no input device at all. And zero frames were captured, so
-            // there is NOTHING to store — a "Failed" History row with a dead-end
-            // Retry would be a lie (blip/discard doctrine).
             let failure: DictationFailure =
                 (error as? AudioCaptureEngine.CaptureError) == .noInputDevice ? .noMicrophone : .audio
             apply(.engineFailed(failure))
-            // Release the failed engine + its open CAF handle (audit L19).
             if let failed = self.capture {
                 Task.detached(priority: .utility) { _ = await failed.stop() }
             }
@@ -514,20 +529,22 @@ public final class DictationCoordinator: ObservableObject {
         return min(Self.trailingRelativeCap, max(Self.trailingSpeechThreshold, relative))
     }
 
-    private func finalizeSession() {
+    /// Immediate finalization path for system sleep: skips trailing-speech hold
+    /// so the CAF handle flushes and closes before macOS suspends the process.
+    public func finalizeForSleep() {
+        finalizeSession(skipTrailingCapture: true)
+    }
+
+    private func finalizeSession(skipTrailingCapture: Bool = false) {
         guard session != nil else { return }
         // The machine decides first; side effects only on an ACCEPTED finalize
         // (same pattern as cancelSession, audit #10). A second stop while a
         // session is in flight must not stop capture or clobber meta.
         guard apply(.finalize) else { return }
         stopCapTimers()
-        // Hand the engine off and release it immediately: stop() now drains the
-        // HAL's in-flight buffer (~50ms mean of real speech) and tears the graph
-        // down — tens to hundreds of ms that must not freeze the main actor. The
-        // pill is already showing .finalizing, so the wait is visually covered.
         let engine = capture
         capture = nil
-        let wasSpeaking = latestLevel >= currentTrailingThreshold()
+        let wasSpeaking = !skipTrailingCapture && latestLevel >= currentTrailingThreshold()
         micLevel = 0
         Task { @MainActor [weak self] in
             if wasSpeaking, let engine {
@@ -667,9 +684,14 @@ public final class DictationCoordinator: ObservableObject {
                             verbatim: self.lastInterim,
                             cleaned: liveResult.cleanedTranscript
                         )
-                        self.correctionSegments = diff.contains(where: \.isCut) ? diff : []
+                        let segments = diff.contains(where: \.isCut) ? diff : []
+                        self.correctionSegments = segments
                         self.partialTranscript = liveResult.cleanedTranscript
                         self.correctedTranscript = liveResult.cleanedTranscript
+                        self.liveCorrection = LiveCorrection(
+                            text: liveResult.cleanedTranscript,
+                            segments: segments
+                        )
                         await self.completeTranscription(
                             sessionID: sessionID, outcome: liveResult, startedAt: finalizeStartedAt
                         )

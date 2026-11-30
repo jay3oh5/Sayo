@@ -34,7 +34,12 @@ public final class EventTapEngine {
         case running
     }
 
-    public private(set) var state: State = .stopped
+    private var _state: State = .stopped
+    public var state: State {
+        lock.lock()
+        defer { lock.unlock() }
+        return _state
+    }
 
     /// Called with each intent, on an arbitrary internal thread — the owner hops
     /// to the main actor.
@@ -102,45 +107,81 @@ public final class EventTapEngine {
     /// Safe to call again after the user grants Accessibility (onboarding flow).
     @discardableResult
     public func start() -> Bool {
-        if state == .permissionDenied {
+        lock.lock()
+        if _state == .permissionDenied {
             tapThread = nil
-            state = .stopped
+            _state = .stopped
         }
-        guard tapThread == nil else { return state == .running }
+        if tapThread != nil {
+            let running = _state == .running
+            lock.unlock()
+            return running
+        }
 
-        let thread = Thread { [weak self] in
-            self?.threadMain()
+        let ready = DispatchSemaphore(value: 0)
+        // Hold a strong reference to `self` for the lifetime of the runloop thread
+        // so the unretained CGEventTap callback pointer can never outlive `self`
+        // while the tap is installed. `stop()` breaks the runloop and invalidates
+        // the Mach port, letting the thread exit and release `self`.
+        let thread = Thread {
+            self.threadMain(ready: ready)
         }
         thread.name = "com.ammaar.jot.eventtap"
         thread.qualityOfService = .userInteractive
         tapThread = thread
-        thread.start()
+        lock.unlock()
 
-        // Wait briefly for the thread to report tap creation success/failure.
-        let deadline = Date().addingTimeInterval(2)
-        while state == .stopped && Date() < deadline {
-            usleep(10_000)
-        }
-        if state == .running {
+        thread.start()
+        _ = ready.wait(timeout: .now() + 2.0)
+
+        let running = state == .running
+        if running {
             startHealthTimer()
         }
-        return state == .running
+        return running
     }
 
     public func stop() {
-        doubleTapTimer?.cancel(); doubleTapTimer = nil
-        healthTimer?.cancel(); healthTimer = nil
-        if let runLoop { CFRunLoopStop(runLoop) }
-        if let tapPort { CGEvent.tapEnable(tap: tapPort, enable: false) }
+        timerQueue.async { [weak self] in
+            self?.doubleTapTimer?.cancel()
+            self?.doubleTapTimer = nil
+            self?.healthTimer?.cancel()
+            self?.healthTimer = nil
+        }
+        lock.lock()
+        let port = tapPort
+        let loop = runLoop
         tapPort = nil
         runLoop = nil
         tapThread = nil
-        state = .stopped
+        _state = .stopped
+        lock.unlock()
+
+        if let port {
+            CGEvent.tapEnable(tap: port, enable: false)
+            CFMachPortInvalidate(port)
+        }
+        if let loop {
+            CFRunLoopStop(loop)
+        }
+    }
+
+    /// Re-enables the tap immediately if macOS disabled it (e.g. across sleep/wake).
+    public func ensureEnabled() {
+        lock.lock()
+        let port = tapPort
+        lock.unlock()
+        guard let port else { return }
+        if !CGEvent.tapIsEnabled(tap: port) {
+            CGEvent.tapEnable(tap: port, enable: true)
+            Log.hotkey.warning("EventTapEngine: tap was disabled — re-enabled")
+            onTapRevived?()
+        }
     }
 
     // MARK: - Tap thread
 
-    private func threadMain() {
+    private func threadMain(ready: DispatchSemaphore) {
         let mask: CGEventMask =
             (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
 
@@ -158,18 +199,31 @@ public final class EventTapEngine {
             userInfo: selfPtr
         ) else {
             Log.hotkey.error("EventTapEngine: tap creation failed — Accessibility not granted")
-            state = .permissionDenied
+            lock.lock()
+            _state = .permissionDenied
+            tapThread = nil
+            lock.unlock()
+            ready.signal()
             return
         }
 
-        tapPort = tap
+        let currentLoop = CFRunLoopGetCurrent()
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        runLoop = CFRunLoopGetCurrent()
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
+        CFRunLoopAddSource(currentLoop, source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
-        state = .running
-        Log.hotkey.info("EventTapEngine: tap running (key=\(self.key.rawValue, privacy: .public))")
+
+        lock.lock()
+        tapPort = tap
+        runLoop = currentLoop
+        _state = .running
+        let currentKey = key.rawValue
+        lock.unlock()
+        ready.signal()
+
+        Log.hotkey.info("EventTapEngine: tap running (key=\(currentKey, privacy: .public))")
         CFRunLoopRun()
+        CGEvent.tapEnable(tap: tap, enable: false)
+        CFMachPortInvalidate(tap)
         Log.hotkey.info("EventTapEngine: run loop exited")
     }
 
@@ -178,8 +232,11 @@ public final class EventTapEngine {
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         // Tap health: the OS silently disables taps that are slow or during login events.
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tapPort {
-                CGEvent.tapEnable(tap: tapPort, enable: true)
+            lock.lock()
+            let port = tapPort
+            lock.unlock()
+            if let port {
+                CGEvent.tapEnable(tap: port, enable: true)
                 Log.hotkey.warning("EventTapEngine: tap disabled by \(type == .tapDisabledByTimeout ? "timeout" : "user input", privacy: .public) — re-enabled")
                 onTapRevived?()
             }
@@ -288,17 +345,18 @@ public final class EventTapEngine {
     // MARK: - Health polling
 
     private func startHealthTimer() {
-        let timer = DispatchSource.makeTimerSource(queue: timerQueue)
-        timer.schedule(deadline: .now() + 5, repeating: 5)
-        timer.setEventHandler { [weak self] in
-            guard let self, let tapPort = self.tapPort else { return }
-            if !CGEvent.tapIsEnabled(tap: tapPort) {
-                CGEvent.tapEnable(tap: tapPort, enable: true)
-                Log.hotkey.warning("EventTapEngine: health poll found tap disabled — re-enabled")
-                self.onTapRevived?()
+        timerQueue.async { [weak self] in
+            guard let self else { return }
+            self.healthTimer?.cancel()
+            let timer = DispatchSource.makeTimerSource(queue: self.timerQueue)
+            // 30s interval + 5s leeway avoids 12 idle CPU wakeups/minute while
+            // still backing up the instant tapDisabledBy* callbacks and wake checks.
+            timer.schedule(deadline: .now() + 30, repeating: 30, leeway: .seconds(5))
+            timer.setEventHandler { [weak self] in
+                self?.ensureEnabled()
             }
+            timer.resume()
+            self.healthTimer = timer
         }
-        timer.resume()
-        healthTimer = timer
     }
 }

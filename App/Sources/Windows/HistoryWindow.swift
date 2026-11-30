@@ -26,6 +26,8 @@ struct HistoryPane: View {
 
     @State private var query = ""
     @State private var records: [DictationRecord] = []
+    @State private var attention: [DictationRecord] = []
+    @State private var groupedTimeline: [(day: String, items: [DictationRecord])] = []
     @State private var stats = HistoryStore.Stats(totalWords: 0, totalDictations: 0, averageWPM: 0)
     @State private var detailRecord: DictationRecord?
     @State private var showAllAttention = false
@@ -33,6 +35,13 @@ struct HistoryPane: View {
     @State private var copiedExport = false
     @Environment(\.colorScheme) private var scheme
     private var grad: CGFloat { scheme == .dark ? 25 : 0 }
+
+    private static let dayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.doesRelativeDateFormatting = true
+        return formatter
+    }()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -43,14 +52,14 @@ struct HistoryPane: View {
                 recordList
             }
         }
-        .onAppear(perform: reload)
+        .onAppear(perform: reloadAll)
         // Live pane: dictations landing, retries draining, and deletions all
         // announce themselves — no polling, no guessed delays.
         .onReceive(
             NotificationCenter.default.publisher(for: .gtHistoryDidChange)
                 .debounce(for: .milliseconds(250), scheduler: RunLoop.main)
         ) { _ in
-            reload()
+            reloadAll()
         }
         .sheet(item: $detailRecord) { record in
             RecordDetailSheet(
@@ -59,7 +68,7 @@ struct HistoryPane: View {
                 onDelete: {
                     store.delete(id: record.id, removeFolder: true)
                     detailRecord = nil
-                    reload()
+                    reloadAll()
                 }
             )
         }
@@ -92,14 +101,27 @@ struct HistoryPane: View {
                             .frame(width: 12, height: 4)
                     }
                 }
+                .accessibilityHidden(true)
             }
             HStack(spacing: JotUI.Spacing.xs) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
                 TextField("Search your dictations", text: $query)
                     .textFieldStyle(.plain)
                     .font(JotUI.TypeScale.body(grad: grad))
-                    .onChange(of: query) { _, _ in reload() }
+                    .onChange(of: query) { _, _ in reloadRecords() }
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear search")
+                    .accessibilityLabel("Clear search")
+                }
             }
             .padding(.horizontal, JotUI.Spacing.s)
             .padding(.vertical, 7)
@@ -119,40 +141,10 @@ struct HistoryPane: View {
                 .font(JotUI.TypeScale.labelSmall(grad: grad))
                 .foregroundStyle(.secondary)
         }
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: - List
-
-    private var groupedTimeline: [(day: String, items: [DictationRecord])] {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.doesRelativeDateFormatting = true
-        var groups: [(String, [DictationRecord])] = []
-        for record in timeline {
-            let day = formatter.string(from: record.startedAt)
-            if groups.last?.0 == day {
-                groups[groups.count - 1].1.append(record)
-            } else {
-                groups.append((day, [record]))
-            }
-        }
-        return groups.map { (day: $0.0, items: $0.1) }
-    }
-
-    /// Rows needing action (retryable) — pinned above the timeline of words.
-    private var attention: [DictationRecord] {
-        records.filter { record in
-            record.displayText.isEmpty || SessionMeta.Status(rawValue: record.status) == .queuedForRetry
-                || SessionMeta.Status(rawValue: record.status) == .failed
-        }
-    }
-
-    private var timeline: [DictationRecord] {
-        records.filter { record in
-            !record.displayText.isEmpty && SessionMeta.Status(rawValue: record.status) != .queuedForRetry
-                && SessionMeta.Status(rawValue: record.status) != .failed
-        }
-    }
 
     private var recordList: some View {
         List {
@@ -189,7 +181,7 @@ struct HistoryPane: View {
                                 for record in attention {
                                     store.delete(id: record.id, removeFolder: true)
                                 }
-                                reload()
+                                reloadAll()
                             }
                         }
                     }
@@ -239,7 +231,7 @@ struct HistoryPane: View {
             }
             Button {
                 store.delete(id: record.id, removeFolder: true)
-                reload()
+                reloadAll()
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 10))
@@ -302,17 +294,19 @@ struct HistoryPane: View {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
         .contextMenu {
             Button("Copy") { copy(record) }
             Button("Retry Transcription") { onRetry(record) }
             Divider()
             Button("Delete", role: .destructive) {
                 store.delete(id: record.id, removeFolder: true)
-                reload()
+                reloadAll()
             }
         }
     }
@@ -368,18 +362,31 @@ struct HistoryPane: View {
     private var emptyState: some View {
         VStack(spacing: JotUI.Spacing.m) {
             Spacer()
-            HStack(spacing: 5) {
-                ForEach(0..<4, id: \.self) { index in
-                    RoundedRectangle(cornerRadius: 3)
-                        .fill(JotUI.Colors.brandQuad[index])
-                        .frame(width: 6, height: [18, 30, 24, 14][index])
+            if query.isEmpty {
+                HStack(spacing: 5) {
+                    ForEach(0..<4, id: \.self) { index in
+                        RoundedRectangle(cornerRadius: 3)
+                            .fill(JotUI.Colors.brandQuad[index])
+                            .frame(width: 6, height: [18, 30, 24, 14][index])
+                    }
                 }
+                .accessibilityHidden(true)
+                Text("Nothing here yet")
+                    .font(JotUI.TypeScale.title(grad: grad))
+                Text("Hold \(SettingsStore().hotkeyKey.displayName) and say hello.")
+                    .font(JotUI.TypeScale.body(grad: grad))
+                    .foregroundStyle(.secondary)
+            } else {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 24))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Text("No matching dictations")
+                    .font(JotUI.TypeScale.title(grad: grad))
+                Button("Clear Search") { query = "" }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             }
-            Text("Nothing here yet")
-                .font(JotUI.TypeScale.title(grad: grad))
-            Text("Hold fn and say hello.")
-                .font(JotUI.TypeScale.body(grad: grad))
-                .foregroundStyle(.secondary)
             Spacer()
         }
         .frame(maxWidth: .infinity)
@@ -412,9 +419,37 @@ struct HistoryPane: View {
         pasteboard.setString(record.displayText, forType: .string)
     }
 
-    private func reload() {
-        records = store.records(matching: query.isEmpty ? nil : query)
+    private func reloadAll() {
+        reloadRecords()
+        reloadStats()
+    }
+
+    private func reloadStats() {
         stats = store.stats()
+    }
+
+    private func reloadRecords() {
+        let fetched = store.records(matching: query.isEmpty ? nil : query)
+        records = fetched
+
+        var nextAttention: [DictationRecord] = []
+        var groups: [(day: String, items: [DictationRecord])] = []
+        for record in fetched {
+            let status = SessionMeta.Status(rawValue: record.status)
+            let needsAttention = record.displayText.isEmpty || status == .queuedForRetry || status == .failed
+            if needsAttention {
+                nextAttention.append(record)
+            } else {
+                let day = Self.dayFormatter.string(from: record.startedAt)
+                if groups.last?.day == day {
+                    groups[groups.count - 1].items.append(record)
+                } else {
+                    groups.append((day: day, items: [record]))
+                }
+            }
+        }
+        attention = nextAttention
+        groupedTimeline = groups
     }
 
 }
@@ -432,7 +467,8 @@ private struct RecordDetailSheet: View {
     @State private var player: AVAudioPlayer?
     @State private var playbackRate: Float = 1.0
     @State private var currentTime: TimeInterval = 0
-    private let timer = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
+    @State private var audioExists = false
+    @State private var playbackTask: Task<Void, Never>?
     private var grad: CGFloat { scheme == .dark ? 25 : 0 }
 
     var body: some View {
@@ -444,10 +480,11 @@ private struct RecordDetailSheet: View {
                 // halves match reads as broken, so it only appears when a second
                 // model actually rewrote something.
                 if hasDistinctRaw {
-                    Picker("", selection: $showRaw) {
+                    Picker("Transcript version", selection: $showRaw) {
                         Text("Cleaned").tag(false)
                         Text("Raw").tag(true)
                     }
+                    .labelsHidden()
                     .pickerStyle(.segmented)
                     .frame(width: 170)
                 }
@@ -516,22 +553,39 @@ private struct RecordDetailSheet: View {
         }
         .padding(JotUI.Spacing.l)
         .frame(width: 520)
-        .onDisappear {
-            player?.stop()
-            player = nil
-            currentTime = 0
+        .onAppear {
+            let cafURL = FileLayout.audioCAF(in: record.folderURL)
+            audioExists = FileManager.default.fileExists(atPath: cafURL.path)
         }
-        .onReceive(timer) { _ in
-            if let p = player {
-                if p.isPlaying {
-                    currentTime = p.currentTime
-                } else if currentTime > 0 {
-                    // Audio playback finished naturally
+        .onDisappear {
+            stopPlayback()
+        }
+    }
+
+    private func startPlaybackPolling() {
+        playbackTask?.cancel()
+        playbackTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard !Task.isCancelled, let activePlayer = player else { break }
+                if activePlayer.isPlaying {
+                    currentTime = activePlayer.currentTime
+                } else {
                     player = nil
                     currentTime = 0
+                    break
                 }
             }
+            playbackTask = nil
         }
+    }
+
+    private func stopPlayback() {
+        playbackTask?.cancel()
+        playbackTask = nil
+        player?.stop()
+        player = nil
+        currentTime = 0
     }
 
     private var hasDistinctRaw: Bool {
@@ -547,22 +601,21 @@ private struct RecordDetailSheet: View {
     @ViewBuilder
     private var audioButton: some View {
         let cafURL = FileLayout.audioCAF(in: record.folderURL)
-        if FileManager.default.fileExists(atPath: cafURL.path) {
+        if audioExists {
             HStack(spacing: JotUI.Spacing.m) {
                 Button {
                     if player?.isPlaying == true {
-                        player?.stop()
-                        player = nil
-                        currentTime = 0
+                        stopPlayback()
                     } else {
                         if player == nil {
                             player = try? AVAudioPlayer(contentsOf: cafURL)
                             player?.enableRate = true
                         }
                         player?.rate = playbackRate
-                        if player?.play() != true {
-                            player = nil
-                            currentTime = 0
+                        if player?.play() == true {
+                            startPlaybackPolling()
+                        } else {
+                            stopPlayback()
                         }
                     }
                 } label: {
@@ -571,12 +624,13 @@ private struct RecordDetailSheet: View {
                 }
                 
                 if player != nil {
-                    Picker("", selection: $playbackRate) {
+                    Picker("Playback speed", selection: $playbackRate) {
                         Text("1x").tag(Float(1.0))
                         Text("1.25x").tag(Float(1.25))
                         Text("1.5x").tag(Float(1.5))
                         Text("2x").tag(Float(2.0))
                     }
+                    .labelsHidden()
                     .pickerStyle(.segmented)
                     .frame(width: 140)
                     .onChange(of: playbackRate) { _, newRate in

@@ -19,7 +19,8 @@ import SwiftUI
 /// idle undulation. Processing state: bars freeze into a silhouette and run the
 /// four-color traveling sweep — the only place the brand quad animates.
 struct WaveformView: View {
-    var level: Float
+    var levelBox: PillModel.LevelBox? = nil
+    var staticLevel: Float = 0
     var processing: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -101,8 +102,9 @@ struct WaveformView: View {
         // Target = level-reactive rise with strong per-bar speech shimmer; the
         // smoother gives it fast attack (bars leap with your voice) and slow
         // release (they fall like a VU meter, not a strobe).
+        let currentLevel = levelBox?.value ?? staticLevel
         let shimmer = sin(time * 2 * .pi * (2.4 + Double(index) * 0.55) + Self.phases[index] * 2)
-        let target = CGFloat(level) * Self.weights[index] * (1 + CGFloat(shimmer) * 0.35)
+        let target = CGFloat(currentLevel) * Self.weights[index] * (1 + CGFloat(shimmer) * 0.35)
         let smoothed = smoother.step(bar: index, toward: min(1, max(0, target)))
         // Idle breathing keeps the pill alive between phrases.
         let idle = sin(time * 2 * .pi * 0.8 + Self.phases[index]) * 2
@@ -127,7 +129,7 @@ struct WaveformView: View {
                         width: Self.barWidth,
                         height: Self.minHeight + Self.weights[index] * 14
                     )
-                    .opacity(processing ? 0.8 : 0.4 + Double(level) * 0.6)
+                    .opacity(processing ? 0.8 : 0.4 + Double(staticLevel) * 0.6)
             }
         }
         .frame(height: Self.maxHeight)

@@ -31,20 +31,30 @@ struct DictionaryView: View {
     /// dictionary", "Imported 12 words") — silence on a failed action reads as
     /// a broken button.
     @State private var feedback: String?
+    @State private var feedbackTask: Task<Void, Never>?
     @Environment(\.colorScheme) private var scheme
     private var grad: CGFloat { scheme == .dark ? 25 : 0 }
 
     var body: some View {
         VStack(spacing: 0) {
             addRow
+            if !entries.isEmpty {
+                searchBar
+            }
             if entries.isEmpty {
                 emptyState
+            } else if filtered.isEmpty {
+                noMatchesState
             } else {
                 entryList
             }
             footer
         }
         .onAppear(perform: reload)
+        .onDisappear {
+            feedbackTask?.cancel()
+            feedbackTask = nil
+        }
     }
 
     private var addRow: some View {
@@ -121,6 +131,51 @@ struct DictionaryView: View {
         var id: UUID { entry.id }
     }
 
+    private var searchBar: some View {
+        HStack(spacing: JotUI.Spacing.xs) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField("Search dictionary", text: $search)
+                .textFieldStyle(.plain)
+                .font(JotUI.TypeScale.body(grad: grad))
+            if !search.isEmpty {
+                Button {
+                    search = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Clear search")
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, JotUI.Spacing.s)
+        .padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: JotUI.Radius.small).fill(.quaternary.opacity(0.5)))
+        .padding(.horizontal, JotUI.Spacing.m)
+        .padding(.bottom, JotUI.Spacing.s)
+    }
+
+    private var noMatchesState: some View {
+        VStack(spacing: JotUI.Spacing.s) {
+            Spacer()
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 24))
+                .foregroundStyle(JotUI.Colors.onSurfaceVariant)
+                .accessibilityHidden(true)
+            Text("No matching entries")
+                .font(JotUI.TypeScale.title(grad: grad))
+                .foregroundStyle(JotUI.Colors.onSurface)
+            Button("Clear Search") { search = "" }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     private var entryList: some View {
         List(filtered) { item in
             let entry = item.entry
@@ -172,7 +227,6 @@ struct DictionaryView: View {
         }
         .listStyle(.inset)
         .scrollContentBackground(.hidden)
-        .searchable(text: $search, placement: .automatic, prompt: "Search")
     }
 
     private var emptyState: some View {
@@ -233,9 +287,11 @@ struct DictionaryView: View {
     }
 
     private func showFeedback(_ message: String) {
+        feedbackTask?.cancel()
         feedback = message
-        Task { @MainActor in
+        feedbackTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
             feedback = nil
         }
     }
@@ -254,7 +310,7 @@ struct DictionaryView: View {
 
     private func exportCSV() {
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = "jot-dictionary.csv"
+        panel.nameFieldStringValue = "sayo-dictionary.csv"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             try store.exportCSV().write(to: url, atomically: true, encoding: .utf8)

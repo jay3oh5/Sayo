@@ -56,8 +56,20 @@ public enum AudioInputDevices {
         }
     }
 
+    private static let monitoringLock = NSLock()
+    private static var isMonitoringDefaultChanges = false
+
     /// Signal, never poll: CoreAudio tells us when the default input moves.
+    /// Idempotent — calling more than once does not register duplicate listeners.
     public static func startMonitoringDefaultChanges() {
+        monitoringLock.lock()
+        guard !isMonitoringDefaultChanges else {
+            monitoringLock.unlock()
+            return
+        }
+        isMonitoringDefaultChanges = true
+        monitoringLock.unlock()
+
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -95,14 +107,38 @@ public enum AudioInputDevices {
         currentDefaultID().flatMap(uid(of:))
     }
 
-    /// Looks up the transient AudioDeviceID for a persistent CoreAudio device UID.
+    /// Looks up the transient AudioDeviceID for a persistent CoreAudio device UID
+    /// in O(1) via CoreAudio UID translation instead of enumerating every device.
     public static func id(for uid: String) -> AudioDeviceID? {
-        list().first(where: { $0.uid == uid })?.id
+        guard !uid.isEmpty else { return nil }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfUID: CFString = uid as CFString
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = withUnsafePointer(to: &cfUID) { uidPtr in
+            AudioObjectGetPropertyData(
+                AudioObjectID(kAudioObjectSystemObject),
+                &address,
+                UInt32(MemoryLayout<CFString>.size),
+                uidPtr,
+                &size,
+                &deviceID
+            )
+        }
+        guard status == noErr, deviceID != AudioDeviceID(kAudioObjectUnknown), hasInputStreams(deviceID) else {
+            return nil
+        }
+        return deviceID
     }
 
-    /// Looks up the device with the given persistent CoreAudio UID.
+    /// Looks up the device with the given persistent CoreAudio UID in O(1).
     public static func device(forUID uid: String) -> Device? {
-        list().first(where: { $0.uid == uid })
+        guard let deviceID = id(for: uid), let name = name(of: deviceID) else { return nil }
+        return Device(id: deviceID, name: name, uid: uid)
     }
 
     @discardableResult
@@ -190,7 +226,7 @@ public enum AudioInputDevices {
         return AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr && size > 0
     }
 
-    private static func name(of id: AudioDeviceID) -> String? {
+    public static func name(of id: AudioDeviceID) -> String? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioObjectPropertyName,
             mScope: kAudioObjectPropertyScopeGlobal,

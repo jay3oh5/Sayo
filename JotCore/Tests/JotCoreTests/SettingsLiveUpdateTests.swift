@@ -24,7 +24,8 @@ final class SettingsLiveUpdateTests: XCTestCase {
     override func tearDown() {
         for key in ["showIdleIndicator", "soundsEnabled", "doubleTapLock", "gateTrips",
                     "experimentalNoiseHandling", "smartTranscription", "smartCleanupPass",
-                    "legacyTranscribeEndpoint", "preferredInputDeviceUID", "restoreMicAfterDictation"] {
+                    "legacyTranscribeEndpoint", "preferredInputDeviceUID", "restoreMicAfterDictation",
+                    "allowURLAutomation"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
     }
@@ -55,6 +56,7 @@ final class SettingsLiveUpdateTests: XCTestCase {
         expectChange(forKey: "experimentalNoiseHandling") { settings.setExperimentalNoiseHandling(true) }
         expectChange(forKey: "preferredInputDeviceUID") { settings.setPreferredInputDeviceUID("test-device-uid") }
         expectChange(forKey: "restoreMicAfterDictation") { settings.setRestoreMicAfterDictation(false) }
+        expectChange(forKey: "allowURLAutomation") { settings.setAllowURLAutomation(true) }
     }
 
     func testManualReEnableClearsGateTrips() {

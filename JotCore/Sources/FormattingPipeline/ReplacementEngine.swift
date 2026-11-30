@@ -31,31 +31,54 @@ public enum ReplacementEngine {
         }
     }
 
+    private static let regexCacheLock = NSLock()
+    private static var regexCache: [String: NSRegularExpression] = [:]
+    private static let maxCachedRegexes = 512
+
+    private static func compiledRegex(for wrong: String) -> NSRegularExpression? {
+        regexCacheLock.lock()
+        if let cached = regexCache[wrong] {
+            regexCacheLock.unlock()
+            return cached
+        }
+        regexCacheLock.unlock()
+
+        // Build the pattern with resilience for phrase-level substitutions:
+        // 1. Literal spaces (single or consecutive) become \s+ to handle variable spacing
+        // 2. Straight or smart single quotes become ['’‘] to handle dictation variants
+        // 3. Straight or smart double quotes become ["“”] to handle dictation variants
+        var basePattern = NSRegularExpression.escapedPattern(for: wrong)
+        basePattern = basePattern.replacingOccurrences(of: " +", with: "\\\\s+", options: .regularExpression)
+        basePattern = basePattern.replacingOccurrences(of: "['’‘]", with: "['’‘]", options: .regularExpression)
+        basePattern = basePattern.replacingOccurrences(of: "[\"“”]", with: "[\"“”]", options: .regularExpression)
+
+        // Lookarounds instead of \b: word boundaries silently never match when
+        // the wrong form starts/ends with punctuation ("e.g.", "c++") (audit L21).
+        let pattern = "(?<![\\w])\(basePattern)(?![\\w])"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+
+        regexCacheLock.lock()
+        if regexCache.count >= maxCachedRegexes {
+            regexCache.removeAll(keepingCapacity: true)
+        }
+        regexCache[wrong] = regex
+        regexCacheLock.unlock()
+        return regex
+    }
+
     public static func apply(_ rules: [Rule], to text: String) -> String {
         guard !rules.isEmpty else { return text }
         var result = text
         // Longest wrong-form first so "gemini api" wins over "gemini".
         for rule in rules.sorted(by: { $0.wrong.count > $1.wrong.count }) {
-            guard !rule.wrong.isEmpty else { continue }
-            
-            // Build the pattern with resilience for phrase-level substitutions
-            // 1. Literal spaces (single or consecutive) become \s+ to handle variable spacing
-            // 2. Straight or smart single quotes become ['’‘] to handle dictation variants
-            // 3. Straight or smart double quotes become ["“”] to handle dictation variants
-            var basePattern = NSRegularExpression.escapedPattern(for: rule.wrong)
-            basePattern = basePattern.replacingOccurrences(of: " +", with: "\\\\s+", options: .regularExpression)
-            basePattern = basePattern.replacingOccurrences(of: "['’‘]", with: "['’‘]", options: .regularExpression)
-            basePattern = basePattern.replacingOccurrences(of: "[\"“”]", with: "[\"“”]", options: .regularExpression)
-            
-            // Lookarounds instead of \b: word boundaries silently never match when
-            // the wrong form starts/ends with punctuation ("e.g.", "c++") (audit L21).
-            let pattern = "(?<![\\w])\(basePattern)(?![\\w])"
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
+            guard !rule.wrong.isEmpty, let regex = compiledRegex(for: rule.wrong) else { continue }
             let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result)).reversed()
             for match in matches {
                 guard let range = Range(match.range, in: result) else { continue }
                 let original = String(result[range])
-                
+
                 let replacement = rule.isSnippet ? rule.right : propagateCase(from: original, to: rule.right, wrong: rule.wrong)
                 result.replaceSubrange(range, with: replacement)
             }

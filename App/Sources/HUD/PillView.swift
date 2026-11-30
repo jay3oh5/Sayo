@@ -22,6 +22,7 @@ import JotCore
 struct PillView: View {
     @ObservedObject var model: PillModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         content
@@ -80,7 +81,7 @@ struct PillView: View {
                             .font(JotUI.TypeScale.numeric())
                             .foregroundStyle(JotUI.Colors.onSurface)
                     }
-                    WaveformView(level: model.level, processing: false)
+                    WaveformView(levelBox: model.levelBox, staticLevel: model.staticLevel, processing: false)
                     if !model.partial.isEmpty {
                         Text(model.partial)
                             .font(JotUI.TypeScale.labelSmall())
@@ -111,7 +112,7 @@ struct PillView: View {
             if model.partial.isEmpty {
                 pillSurface(width: model.slow ? 220 : 132) {
                     HStack(spacing: JotUI.Spacing.s) {
-                        WaveformView(level: 0, processing: true)
+                        WaveformView(processing: true)
                         if model.slow {
                             Text("Still working…")
                                 .font(JotUI.TypeScale.label())
@@ -125,7 +126,7 @@ struct PillView: View {
                     HStack(spacing: JotUI.Spacing.s) {
                         // A small four-colour tick keeps "working" legible while
                         // the sentence holds its place.
-                        WaveformView(level: 0, processing: true)
+                        WaveformView(processing: true)
                             .frame(width: 34)
                         if model.correction.isEmpty {
                             Text(model.partial)
@@ -158,8 +159,9 @@ struct PillView: View {
                 Text(message)
                     .font(JotUI.TypeScale.label())
                     .foregroundStyle(JotUI.Colors.onSurface)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false) // never truncate — the pill hugs the text
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .truncationMode(.tail)
                     .padding(.horizontal, JotUI.Spacing.xxs)
             }
 
@@ -172,7 +174,7 @@ struct PillView: View {
 
     /// Liquid Glass on macOS 26+ (the pill is transient functional UI — exactly
     /// where the HIG wants glass); a plain Material-surface capsule earlier.
-    /// No borders, no edge glows — the glass edge is the only edge.
+    /// Honors Increase Contrast with a crisp border and solid surface legibility.
     private func pillSurface<Content: View>(
         width: CGFloat?,
         tint: Color? = nil,
@@ -180,15 +182,12 @@ struct PillView: View {
     ) -> some View {
         content()
             .padding(.horizontal, JotUI.Spacing.m)
-            .frame(width: width, height: 48)
+            .padding(.vertical, JotUI.Spacing.xs)
+            .frame(width: width)
+            .frame(minHeight: 48)
             .frame(maxWidth: width == nil ? 560 : nil)
-            // Content is clipped to the capsule, not merely framed by it. A frame
-            // constrains layout but does not stop a child drawing outside it, so
-            // a line of text wider than the pill painted straight across the
-            // surface and past its edge. Every state gets this, not just the one
-            // that happened to overflow first.
             .clipShape(Capsule())
-            .gtGlassCapsule(tint: tint)
+            .gtGlassCapsule(tint: tint, highContrast: contrast == .increased)
     }
 
     private var stopButton: some View {
@@ -215,7 +214,7 @@ struct PillView: View {
                 .stroke(JotUI.Colors.success, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
                 .frame(width: 20, height: 20)
                 .frame(width: 48, height: 48)
-                .gtGlassCircle()
+                .gtGlassCircle(highContrast: contrast == .increased)
             if let words, words > 20 {
                 Text("\(words) words")
                     .font(JotUI.TypeScale.labelSmall())
@@ -233,13 +232,15 @@ struct PillView: View {
             Text(message)
                 .font(JotUI.TypeScale.label())
                 .foregroundStyle(JotUI.Colors.onErrorContainer)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
+                .lineLimit(2)
+                .truncationMode(.tail)
         }
         .padding(.horizontal, JotUI.Spacing.m)
-        .frame(height: 48)
+        .padding(.vertical, JotUI.Spacing.xs)
+        .frame(minHeight: 48)
         .frame(maxWidth: 560)
-        .gtGlassCapsule(tint: JotUI.Colors.errorContainer)
+        .clipShape(Capsule())
+        .gtGlassCapsule(tint: JotUI.Colors.errorContainer, highContrast: contrast == .increased)
         .modifier(ShakeEffect(shakes: reduceMotion ? 0 : 3))
     }
 
@@ -274,6 +275,8 @@ private struct IdleDotView: View {
     @FocusState private var isFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @Environment(\.colorSchemeContrast) private var contrast
+
     private var isActive: Bool {
         hovering || isFocused
     }
@@ -306,9 +309,9 @@ private struct IdleDotView: View {
             .frame(width: isActive ? 116 : 40, height: isActive ? 34 : 8)
             .background(
                 Capsule()
-                    .fill(JotUI.Colors.onSurfaceVariant.opacity(isActive ? 0.04 : 0.18))
+                    .fill(JotUI.Colors.onSurfaceVariant.opacity(isActive ? 0.04 : (contrast == .increased ? 0.35 : 0.18)))
             )
-            .gtGlassCapsule()
+            .gtGlassCapsule(highContrast: contrast == .increased)
             .contentShape(Capsule().scale(isActive ? 1.2 : 2.4)) // generous hit + hover target
             .animation(reduceMotion ? .linear(duration: 0.15) : (isActive ? Self.bloom : Self.settle), value: isActive)
         }
@@ -323,10 +326,22 @@ private struct IdleDotView: View {
 // MARK: - Glass surface (macOS 26+) with Material fallback
 
 extension View {
-    /// Borderless capsule surface: Liquid Glass on macOS 26+, surface+shadow before.
+    /// Capsule surface: Liquid Glass on macOS 26+, surface+shadow before.
+    /// Adds a high-contrast border and opaque surface when Increase Contrast is on.
     @ViewBuilder
-    func gtGlassCapsule(tint: Color? = nil) -> some View {
-        if #available(macOS 26.0, *) {
+    func gtGlassCapsule(tint: Color? = nil, highContrast: Bool = false) -> some View {
+        if highContrast {
+            self
+                .background(
+                    Capsule()
+                        .fill(tint ?? JotUI.Colors.surface)
+                        .shadow(color: .black.opacity(0.28), radius: 12, y: 2)
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(JotUI.Colors.outline, lineWidth: 1.5)
+                )
+        } else if #available(macOS 26.0, *) {
             if let tint {
                 self.glassEffect(.regular.tint(tint.opacity(0.85)), in: .capsule)
             } else {
@@ -342,8 +357,19 @@ extension View {
     }
 
     @ViewBuilder
-    func gtGlassCircle() -> some View {
-        if #available(macOS 26.0, *) {
+    func gtGlassCircle(highContrast: Bool = false) -> some View {
+        if highContrast {
+            self
+                .background(
+                    Circle()
+                        .fill(JotUI.Colors.surface)
+                        .shadow(color: .black.opacity(0.28), radius: 12, y: 2)
+                )
+                .overlay(
+                    Circle()
+                        .strokeBorder(JotUI.Colors.outline, lineWidth: 1.5)
+                )
+        } else if #available(macOS 26.0, *) {
             self.glassEffect(.regular, in: .circle)
         } else {
             self.background(

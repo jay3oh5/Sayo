@@ -35,11 +35,12 @@ struct CorrectionView: View {
 
     let segments: [TranscriptDiff.Segment]
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var marked = false
     @State private var collapsed = false
 
-    /// `.q .cut.is-marked { color: var(--chip-cut) }` — the site's cut red.
-    private static let cutInk = Color(red: 0xC5 / 255, green: 0x22 / 255, blue: 0x1F / 255)
+    /// Adaptive error ink (#B3261E light / #F2B8B5 dark) for WCAG AA legibility in both modes.
+    private static let cutInk = JotUI.Colors.error
 
     /// Long enough to read a few words before they go. The site holds 780ms
     /// between marking and collapsing.
@@ -106,7 +107,7 @@ struct CorrectionView: View {
     }
 
     private func run() {
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+        guard !reduceMotion else {
             // The edit still reads — it simply does not animate.
             marked = true
             collapsed = true

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import AppKit
+import Combine
 import SwiftUI
 import JotCore
 
@@ -23,6 +24,8 @@ import JotCore
 final class PillHUDController {
     let model = PillModel()
     private let panel: NSPanel
+    private var stateBag: AnyCancellable?
+    private var isShown = false
 
     init() {
         panel = NSPanel(
@@ -40,15 +43,24 @@ final class PillHUDController {
         panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = true
         panel.acceptsMouseMovedEvents = true
+        panel.ignoresMouseEvents = true
         panel.contentView = NSHostingView(
             rootView: PillRootView(model: model)
         )
         reposition()
+
+        stateBag = model.$state
+            .removeDuplicates()
+            .sink { [weak self] newState in
+                self?.syncPanelInteractivity(for: newState)
+                self?.announceIfVoiceOverActive(newState)
+            }
     }
 
     func show() {
+        isShown = true
         reposition()
-        panel.orderFrontRegardless()
+        syncPanelInteractivity(for: model.state)
     }
 
     /// Called at each session start so the pill follows the display the user is
@@ -58,7 +70,54 @@ final class PillHUDController {
     }
 
     func hide() {
+        isShown = false
+        panel.ignoresMouseEvents = true
         panel.orderOut(nil)
+    }
+
+    /// Ensures the `.screenSaver`-level panel never intercepts clicks/hovers or
+    /// wastes WindowServer compositing when hidden or displaying non-interactive UI.
+    private func syncPanelInteractivity(for state: PillState) {
+        guard isShown else { return }
+        switch state {
+        case .hidden:
+            panel.ignoresMouseEvents = true
+            panel.orderOut(nil)
+        case .idleDot, .listening(locked: true):
+            panel.ignoresMouseEvents = false
+            panel.orderFrontRegardless()
+        case .listening(locked: false), .processing, .success, .notice, .error:
+            panel.ignoresMouseEvents = true
+            panel.orderFrontRegardless()
+        }
+    }
+
+    /// Non-activating HUD panels never receive VoiceOver focus, so post explicit
+    /// accessibility announcements for critical status changes.
+    private func announceIfVoiceOverActive(_ state: PillState) {
+        guard NSWorkspace.shared.isVoiceOverEnabled else { return }
+        let message: String?
+        switch state {
+        case .listening(locked: true):
+            message = "Hands-free dictation locked"
+        case .notice(let text):
+            message = text
+        case .error(let text):
+            message = "Error: \(text)"
+        case .success(let words):
+            message = words.map { "Inserted \($0) words" } ?? "Text inserted"
+        case .hidden, .idleDot, .listening(locked: false), .processing:
+            message = nil
+        }
+        guard let message, !message.isEmpty else { return }
+        NSAccessibility.post(
+            element: NSApp as Any,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: message,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ]
+        )
     }
 
     /// Bottom-center of the screen hosting the FOCUSED window — where the text
@@ -82,6 +141,10 @@ final class PillHUDController {
     /// version could block ~100ms per attribute on a busy app, and this runs
     /// on the key-press path where the pill must appear instantly (dogfood).
     private static func screenOfFocusedWindow() -> NSScreen? {
+        // Single-display early-out: skips synchronous WindowServer IPC completely.
+        if NSScreen.screens.count <= 1 {
+            return NSScreen.screens.first
+        }
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
               let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return nil
