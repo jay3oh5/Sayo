@@ -30,8 +30,6 @@ import Foundation
 public struct GeminiTranscriptionService: TranscriptionServicing {
     private let client: GeminiClient
     private let settings: SettingsStore
-    /// Cleanup budget: probe median 0.3s; hard cap so raw fallback keeps us fast.
-    static let cleanupDeadline: TimeInterval = 1.5
 
     public init(client: GeminiClient, settings: SettingsStore = SettingsStore()) {
         self.client = client
@@ -52,17 +50,11 @@ public struct GeminiTranscriptionService: TranscriptionServicing {
 
         let activeModeID = settings.activeModeID
         let resolvedMode = ModeStore().resolveMode(activeModeID: activeModeID, bundleID: context.targetAppBundleID)
-        let basePolicy = settings.formattingPolicy
-        let effectivePolicy: SettingsStore.FormattingPolicy
-        if resolvedMode?.disablesCleanup == true {
-            // Verbatim mode explicitly requests word-for-word transcription with no rewrite pass.
-            effectivePolicy = SettingsStore.FormattingPolicy(nativeSmart: false, cleanupPass: false)
-        } else if activeModeID != nil, let resolvedMode, !resolvedMode.instruction.isEmpty {
-            // An explicit user-selected writing mode engages the cleanup pass for its instruction.
-            effectivePolicy = SettingsStore.FormattingPolicy(nativeSmart: basePolicy.nativeSmart, cleanupPass: true)
-        } else {
-            effectivePolicy = basePolicy
-        }
+        let effectivePolicy = Self.effectiveFormattingPolicy(
+            basePolicy: settings.formattingPolicy,
+            activeModeID: activeModeID,
+            resolvedMode: resolvedMode
+        )
         // Read once per dictation: a toggle flipped mid-flight must not change
         // the rules this transcript is being produced under.
         let vocabulary = Self.vocabularyIfEnabled()
@@ -91,27 +83,88 @@ public struct GeminiTranscriptionService: TranscriptionServicing {
             throw TranscriptionError.emptyTranscript
         }
 
+        let cleaned = await postProcess(
+            raw: trimmedRaw,
+            resolvedMode: resolvedMode,
+            effectivePolicy: effectivePolicy,
+            context: context,
+            config: config
+        )
+        let baseModel = "\(config.transcribeModel)/\(effectivePolicy.mode.rawValue)"
+        let modelID = effectivePolicy.cleanupPass ? "\(baseModel)+\(config.cleanupModel)" : baseModel
+        return TranscriptionResult(
+            rawTranscript: trimmedRaw,
+            cleanedTranscript: cleaned,
+            modelID: modelID
+        )
+    }
+
+    /// Pure policy resolver shared by batch and live transcription:
+    /// - Verbatim (`disablesCleanup`) forces verbatim + no rewrite pass.
+    /// - An explicit active mode, OR a per-app rule targeting a custom or
+    ///   transformative mode (e.g. Bullet Points), engages the cleanup pass.
+    /// - Built-in per-app tone modes respect the user's opt-in `cleanupPass` toggle.
+    public static func effectiveFormattingPolicy(
+        basePolicy: SettingsStore.FormattingPolicy,
+        activeModeID: String?,
+        resolvedMode: WritingMode?
+    ) -> SettingsStore.FormattingPolicy {
+        if resolvedMode?.disablesCleanup == true {
+            return SettingsStore.FormattingPolicy(nativeSmart: false, cleanupPass: false)
+        }
+        if let resolvedMode, !resolvedMode.instruction.isEmpty,
+           (activeModeID != nil || !resolvedMode.isBuiltIn || resolvedMode.allowsTransformativeRewrite) {
+            return SettingsStore.FormattingPolicy(nativeSmart: basePolicy.nativeSmart, cleanupPass: true)
+        }
+        return basePolicy
+    }
+
+    /// Runs the exact same Writing Mode cleanup, validation gate, snippet expansion,
+    /// and dictionary replacement pass for a completed Live transcription stream.
+    public func postProcessLiveTranscript(
+        raw: String,
+        context: DictationContext,
+        baseModelID: String
+    ) async -> TranscriptionResult {
+        let config = settings.geminiConfig
+        let activeModeID = settings.activeModeID
+        let resolvedMode = ModeStore().resolveMode(activeModeID: activeModeID, bundleID: context.targetAppBundleID)
+        let effectivePolicy = Self.effectiveFormattingPolicy(
+            basePolicy: settings.formattingPolicy,
+            activeModeID: activeModeID,
+            resolvedMode: resolvedMode
+        )
+        let cleaned = await postProcess(
+            raw: raw,
+            resolvedMode: resolvedMode,
+            effectivePolicy: effectivePolicy,
+            context: context,
+            config: config
+        )
+        let modelID = effectivePolicy.cleanupPass ? "\(baseModelID)+\(config.cleanupModel)" : baseModelID
+        return TranscriptionResult(rawTranscript: raw, cleanedTranscript: cleaned, modelID: modelID)
+    }
+
+    private func postProcess(
+        raw: String,
+        resolvedMode: WritingMode?,
+        effectivePolicy: SettingsStore.FormattingPolicy,
+        context: DictationContext,
+        config: GeminiConfig
+    ) async -> String {
         guard effectivePolicy.cleanupPass else {
             // Dictionary rules are a HARD guarantee — they apply on every path
             // (audit L9). The gate is deliberately NOT run here: with no second
             // model there is no independent reference, and validate(raw:X, cleaned:X)
             // passes trivially, so running it would be theatre rather than safety.
             let rules = DictionaryStore().replacementRules()
-            let snippetContext = SnippetTemplateEngine.Context.live(appName: context.targetAppName)
-            let text = ReplacementEngine.apply(rules, to: trimmedRaw, snippetContext: snippetContext)
-            return TranscriptionResult(
-                rawTranscript: trimmedRaw,
-                cleanedTranscript: text,
-                modelID: "\(config.transcribeModel)/\(effectivePolicy.mode.rawValue)"
+            let snippetContext = SnippetTemplateEngine.Context.live(
+                appName: context.targetAppName,
+                allowClipboardRead: context.allowLiveClipboard
             )
+            return ReplacementEngine.apply(rules, to: raw, snippetContext: snippetContext)
         }
-
-        let cleaned = await cleanupOrFallback(raw: trimmedRaw, mode: resolvedMode, context: context, config: config)
-        return TranscriptionResult(
-            rawTranscript: trimmedRaw,
-            cleanedTranscript: cleaned,
-            modelID: "\(config.transcribeModel)/\(effectivePolicy.mode.rawValue)+\(config.cleanupModel)"
-        )
+        return await cleanupOrFallback(raw: raw, mode: resolvedMode, context: context, config: config)
     }
 
     // MARK: - Stages
@@ -214,10 +267,15 @@ public struct GeminiTranscriptionService: TranscriptionServicing {
             spellings: dictionary.spellings()
         )
         let transformative = mode?.allowsTransformativeRewrite ?? false
+        let deadline = transformative ? TimeoutPolicy.cleanupTransformative : TimeoutPolicy.cleanupStandard
+        let snippetContext = SnippetTemplateEngine.Context.live(
+            appName: context.targetAppName,
+            allowClipboardRead: context.allowLiveClipboard
+        )
         do {
             let response = try await client.cleanup(
                 prompt: prompt, model: config.cleanupModel,
-                endpoint: config.endpoint, deadline: Self.cleanupDeadline
+                endpoint: config.endpoint, deadline: deadline
             )
             let cleaned = ValidationGate.stripArtifacts(response)
             let verdict = ValidationGate.validate(
@@ -225,11 +283,12 @@ public struct GeminiTranscriptionService: TranscriptionServicing {
                 cleaned: cleaned,
                 allowsTransformativeRewrite: transformative
             )
-            let snippetContext = SnippetTemplateEngine.Context.live(appName: context.targetAppName)
             guard verdict.accepted else {
-                let trips = settings.recordGateTrip()
-                Log.transcription.warning("cleanup gate REJECTED (\(verdict.reason ?? "?", privacy: .public), trip #\(trips) in 24h) — inserting raw")
-                if !transformative {
+                if transformative {
+                    Log.transcription.warning("transformative mode gate REJECTED (\(verdict.reason ?? "?", privacy: .public)) — inserting raw")
+                } else {
+                    let trips = settings.recordGateTrip()
+                    Log.transcription.warning("cleanup gate REJECTED (\(verdict.reason ?? "?", privacy: .public), trip #\(trips) in 24h) — inserting raw")
                     autoDegradeIfNeeded(trips: trips)
                 }
                 return ReplacementEngine.apply(dictionary.replacementRules(), to: raw, snippetContext: snippetContext)
@@ -240,7 +299,6 @@ public struct GeminiTranscriptionService: TranscriptionServicing {
             // Deadline miss / network hiccup on cleanup never costs the dictation —
             // and the dictionary guarantee still holds (audit L9).
             Log.transcription.info("cleanup unavailable (\(String(describing: error), privacy: .public)) — inserting raw")
-            let snippetContext = SnippetTemplateEngine.Context.live(appName: context.targetAppName)
             return ReplacementEngine.apply(dictionary.replacementRules(), to: raw, snippetContext: snippetContext)
         }
     }

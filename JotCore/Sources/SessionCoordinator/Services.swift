@@ -57,11 +57,20 @@ public struct DictationContext: Equatable, Sendable {
     public var targetAppBundleID: String?
     public var targetAppName: String?
     public var targetPID: pid_t?
+    /// False for background retries and crash recovery so `{{clipboard}}` snippets
+    /// never capture whatever unrelated content happens to be on the pasteboard later.
+    public var allowLiveClipboard: Bool
 
-    public init(targetAppBundleID: String? = nil, targetAppName: String? = nil, targetPID: pid_t? = nil) {
+    public init(
+        targetAppBundleID: String? = nil,
+        targetAppName: String? = nil,
+        targetPID: pid_t? = nil,
+        allowLiveClipboard: Bool = true
+    ) {
         self.targetAppBundleID = targetAppBundleID
         self.targetAppName = targetAppName
         self.targetPID = targetPID
+        self.allowLiveClipboard = allowLiveClipboard
     }
 }
 

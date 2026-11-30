@@ -87,7 +87,9 @@ public final class HistoryStore: @unchecked Sendable {
 
     public init(databaseURL: URL) throws {
         try FileManager.default.createDirectory(
-            at: databaseURL.deletingLastPathComponent(), withIntermediateDirectories: true
+            at: databaseURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
         )
         queue = try Self.openOrRecreate(at: databaseURL)
         try migrate()
@@ -251,25 +253,40 @@ public final class HistoryStore: @unchecked Sendable {
         let folders = (try? FileManager.default.contentsOfDirectory(
             at: recordingsRoot, includingPropertiesForKeys: nil
         )) ?? []
+        var diskRecords: [DictationRecord] = []
+        diskRecords.reserveCapacity(folders.count)
         for folder in folders where folder.hasDirectoryPath {
             if let meta = SessionMeta.read(from: folder) {
-                upsert(meta: meta, folder: folder)
+                diskRecords.append(DictationRecord(meta: meta, folder: folder))
             }
         }
-        // Prune orphaned rows — from the UNFILTERED table. records() hides
-        // silent/short-cancelled rows, and exactly those would otherwise linger
-        // forever as invisible ghosts after external folder cleanup.
-        let all = (try? queue.read { db in
-            try DictationRecord.fetchAll(db)
-        }) ?? []
-        let orphans = all.filter {
-            !FileManager.default.fileExists(atPath: $0.folder)
-        }
-        for orphan in orphans {
-            delete(id: orphan.id, removeFolder: false)
-        }
-        if !orphans.isEmpty {
-            Log.history.info("reindex pruned \(orphans.count) orphaned row(s)")
+
+        // Batch all upserts + orphan pruning into a single SQLite write transaction
+        // and fire gtHistoryDidChange ONCE so launch reindex never spams SwiftUI
+        // reloads or N separate fsyncs.
+        do {
+            let result: (changed: Bool, pruned: Int) = try queue.write { db in
+                for record in diskRecords {
+                    try record.save(db)
+                }
+                // Prune orphaned rows — from the UNFILTERED table. records() hides
+                // silent/short-cancelled rows, and exactly those would otherwise linger
+                // forever as invisible ghosts after external folder cleanup.
+                let all = try DictationRecord.fetchAll(db)
+                let orphans = all.filter { !FileManager.default.fileExists(atPath: $0.folder) }
+                for orphan in orphans {
+                    try DictationRecord.deleteOne(db, key: orphan.id)
+                }
+                return (!diskRecords.isEmpty || !orphans.isEmpty, orphans.count)
+            }
+            if result.pruned > 0 {
+                Log.history.info("reindex pruned \(result.pruned) orphaned row(s)")
+            }
+            if result.changed {
+                Self.notifyChanged()
+            }
+        } catch {
+            Log.history.error("HistoryStore: reindex failed: \(error)")
         }
     }
 
@@ -318,9 +335,9 @@ public final class HistoryStore: @unchecked Sendable {
         var clauses: [String] = [visible]
         var args: [DatabaseValueConvertible] = []
 
-        if let query, !query.trimmingCharacters(in: .whitespaces).isEmpty {
+        if let trimmedQuery = query?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedQuery.isEmpty {
             // Escape LIKE wildcards so "100%" finds "100%" (audit L28).
-            let escaped = query
+            let escaped = trimmedQuery
                 .replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "%", with: "\\%")
                 .replacingOccurrences(of: "_", with: "\\_")
@@ -329,9 +346,9 @@ public final class HistoryStore: @unchecked Sendable {
             args.append(contentsOf: [pattern, pattern, pattern])
         }
 
-        if let appName, !appName.trimmingCharacters(in: .whitespaces).isEmpty {
+        if let trimmedApp = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedApp.isEmpty {
             clauses.append("targetAppName = ?")
-            args.append(appName)
+            args.append(trimmedApp)
         }
 
         switch statusFilter {

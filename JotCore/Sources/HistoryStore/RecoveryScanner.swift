@@ -51,8 +51,14 @@ public final class RecoveryScanner {
             // as a dead-end "no_audio_file" failure (production pass 2, P0).
             if meta.rawTranscript != nil {
                 meta.status = .recovered
+                meta.errorCode = nil
+                meta.errorMessage = nil
                 meta.write(to: folder)
                 store.upsert(meta: meta, folder: folder)
+                if SettingsStore().audioRetentionDays < 0 {
+                    try? FileManager.default.removeItem(at: FileLayout.audioCAF(in: folder))
+                    try? FileManager.default.removeItem(at: FileLayout.audioFLAC(in: folder))
+                }
                 if index == 0 {
                     onRecovered?("Recovered your last dictation — it's in History")
                 }
@@ -63,6 +69,7 @@ public final class RecoveryScanner {
             guard FileManager.default.fileExists(atPath: cafURL.path) else {
                 meta.status = .failed
                 meta.errorCode = "no_audio_file"
+                meta.errorMessage = nil
                 meta.write(to: folder)
                 store.upsert(meta: meta, folder: folder)
                 continue
@@ -78,7 +85,8 @@ public final class RecoveryScanner {
                         ?? 60
                     let context = DictationContext(
                         targetAppBundleID: meta.targetAppBundleID,
-                        targetAppName: meta.targetAppName
+                        targetAppName: meta.targetAppName,
+                        allowLiveClipboard: false
                     )
                     let result = try await transcription.transcribe(
                         audioURL: cafURL, durationSeconds: duration, context: context
@@ -87,8 +95,14 @@ public final class RecoveryScanner {
                     meta.cleanedTranscript = result.cleanedTranscript
                     meta.modelID = result.modelID
                     meta.status = .recovered // text ready, user decides in History — never on the clipboard
+                    meta.errorCode = nil
+                    meta.errorMessage = nil
                     meta.write(to: folder)
                     store.upsert(meta: meta, folder: folder)
+                    if SettingsStore().audioRetentionDays < 0 {
+                        try? FileManager.default.removeItem(at: FileLayout.audioCAF(in: folder))
+                        try? FileManager.default.removeItem(at: FileLayout.audioFLAC(in: folder))
+                    }
                     onRecovered?("Recovered your last dictation — it's in History")
                     Log.history.info("RecoveryScanner: recovered \(record.id, privacy: .public)")
                 } catch {

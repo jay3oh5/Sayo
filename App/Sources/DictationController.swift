@@ -29,6 +29,7 @@ final class DictationController {
     private let hud = PillHUDController()
     private let earcons = EarconPlayer()
     private let audioDucker = AudioOutputDucker()
+    private let insertionCoordinator = InsertionCoordinator()
     private let transcriptionService: GeminiTranscriptionService
     private let historyStore: HistoryStore?
     private var recoveryScanner: RecoveryScanner?
@@ -43,6 +44,7 @@ final class DictationController {
     private var slowTimer: Timer?
     private var retentionTimer: Timer?
     private var dismissTask: Task<Void, Never>?
+    private var duckTask: Task<Void, Never>?
     private var accessibilityPollTimer: Timer?
     private var didPromptAccessibilityThisSession = false
     private var previousSystemDeviceUID: String?
@@ -66,6 +68,11 @@ final class DictationController {
         lastTranscriptForPaste() != nil
     }
 
+    @MainActor
+    private final class LatestContextBox {
+        var current = DictationContext()
+    }
+
     /// Builds a live session, or nil — which is the normal answer, since live is
     /// experimental and off by default.
     ///
@@ -73,7 +80,10 @@ final class DictationController {
     /// needs both the Keychain and the Dictionary, and the coordinator should
     /// know about neither.
     @MainActor
-    private static func makeLiveSession() -> LiveTranscribing? {
+    private static func makeLiveSession(
+        transcriptionService: GeminiTranscriptionService,
+        context: DictationContext
+    ) -> LiveTranscribing? {
         let settings = SettingsStore()
         guard settings.liveTranscriptionActive else { return nil }
         // A live path that is reliably broken is worse than one that is off: every
@@ -90,21 +100,33 @@ final class DictationController {
         }
         guard let key = KeychainStore.loadAPIKey(), !key.isEmpty else { return nil }
         let dictionary = DictionaryStore()
+        let resolvedMode = ModeStore().resolveMode(
+            activeModeID: settings.activeModeID,
+            bundleID: context.targetAppBundleID
+        )
+        let smart = (resolvedMode?.disablesCleanup == true) ? false : settings.smartTranscriptionEnabled
         let session = LiveTranscriptionSession(
             transport: WebSocketTransport(apiKey: { key }),
             setup: LiveSetup(
-                smart: settings.smartTranscriptionEnabled,
-                // The same terms the batch path biases with, so switching modes
-                // does not quietly change how someone's name gets spelled.
-                customVocabulary: dictionary.vocabulary()
+                smart: smart,
+                // The same sanitized terms the batch path biases with, so switching
+                // transports never changes spelling bias or injects raw newlines.
+                customVocabulary: dictionary.sanitizedVocabulary()
             )
         )
-        let appName = NSWorkspace.shared.frontmostApplication?.localizedName
+        let baseModelID = "gemini-3.5-transcribe-live"
         return LiveTranscriber(
             session: session,
-            modelID: "gemini-3.5-transcribe-live",
+            modelID: baseModelID,
             replacementRules: { DictionaryStore().replacementRules() },
-            snippetContextProvider: { SnippetTemplateEngine.Context.live(appName: appName) }
+            snippetContextProvider: { SnippetTemplateEngine.Context.live(appName: context.targetAppName) },
+            postProcess: { raw in
+                await transcriptionService.postProcessLiveTranscript(
+                    raw: raw,
+                    context: context,
+                    baseModelID: baseModelID
+                )
+            }
         )
     }
 
@@ -114,10 +136,12 @@ final class DictationController {
         let service = GeminiTranscriptionService(client: client)
         transcriptionService = service
         historyStore = try? HistoryStore.standard()
+        let contextBox = LatestContextBox()
+        let sharedInserter = insertionCoordinator
         coordinator = DictationCoordinator(
             audioFactory: { [warmEngines] in warmEngines.take() },
             transcription: service,
-            insertion: InsertionCoordinator(),
+            insertion: sharedInserter,
             contextProvider: {
                 let app = NSWorkspace.shared.frontmostApplication
                 // Wake Electron/Chromium a11y NOW, while the user is still
@@ -126,13 +150,17 @@ final class DictationController {
                 AccessibilityWaker.wakeIfNeeded(
                     bundleID: app?.bundleIdentifier, pid: app?.processIdentifier
                 )
-                return DictationContext(
+                let context = DictationContext(
                     targetAppBundleID: app?.bundleIdentifier,
                     targetAppName: app?.localizedName,
                     targetPID: app?.processIdentifier
                 )
+                contextBox.current = context
+                return context
             },
-            makeLiveSession: Self.makeLiveSession
+            makeLiveSession: {
+                Self.makeLiveSession(transcriptionService: service, context: contextBox.current)
+            }
         )
     }
 
@@ -142,7 +170,9 @@ final class DictationController {
         slowTimer?.invalidate()
         retentionTimer?.invalidate()
         dismissTask?.cancel()
+        duckTask?.cancel()
         correctionDeferral?.cancel()
+        correctionClearWorkItem?.cancel()
         for token in notificationTokens {
             NotificationCenter.default.removeObserver(token)
         }
@@ -220,7 +250,7 @@ final class DictationController {
                     // Refused begin (secure field / busy): the grammar armed a
                     // phantom session — snap it back or a Space-lock on it
                     // strands .locked and eats the next dictation.
-                    self.audioDucker.restore()
+                    self.cancelDuckAndRestore()
                     self.restoreMicrophoneAfterDictationIfNeeded()
                     self.engine.resetGrammar()
                 }
@@ -235,6 +265,12 @@ final class DictationController {
         notificationTokens.append(NotificationCenter.default.addObserver(forName: .pillDotTapped, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 self?.startHandsFree()
+            }
+        })
+        notificationTokens.append(NotificationCenter.default.addObserver(forName: .jotShortcutRecordingChanged, object: nil, queue: .main) { [weak self] note in
+            let isRecording = (note.object as? Bool) ?? false
+            Task { @MainActor in
+                self?.engine.setSuspendedForShortcutRecording(isRecording)
             }
         })
         // Settings must take effect the moment they're flipped — not on the next
@@ -310,11 +346,14 @@ final class DictationController {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if case .recording = self.coordinator.state {
+                switch self.coordinator.state {
+                case .warming, .recording:
                     Log.session.info("system sleeping — finalizing active dictation immediately")
                     self.coordinator.finalizeForSleep()
+                default:
+                    break
                 }
-                self.audioDucker.restore()
+                self.cancelDuckAndRestore()
             }
         })
 
@@ -619,7 +658,7 @@ final class DictationController {
         let cleaned = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty || cleaned.caseInsensitiveCompare("auto") == .orderedSame || cleaned == WritingMode.autoID {
             SettingsStore().setActiveModeID(nil)
-            showNotice("Mode: Auto (match app)", for: 2.0, sound: nil)
+            showBackgroundNotice("Mode: Auto (match app)", for: 2.0, sound: nil)
             return
         }
         let allModes = ModeStore().modes()
@@ -627,11 +666,11 @@ final class DictationController {
             ?? allModes.first { $0.id.caseInsensitiveCompare(cleaned) == .orderedSame }
             ?? allModes.first { $0.name.caseInsensitiveCompare(cleaned) == .orderedSame }
         guard let match else {
-            showNotice("Unknown writing mode: \(cleaned)", for: 2.5, sound: nil)
+            showBackgroundNotice("Unknown writing mode: \(cleaned)", for: 2.5, sound: nil)
             return
         }
         SettingsStore().setActiveModeID(match.id)
-        showNotice("Mode: \(match.name)", for: 2.0, sound: nil)
+        showBackgroundNotice("Mode: \(match.name)", for: 2.0, sound: nil)
     }
 
     /// Cycles through `[Auto] + pinned modes` and announces the active mode in the HUD pill.
@@ -641,9 +680,9 @@ final class DictationController {
         let nextID = modeStore.nextCycleModeID(after: settings.activeModeID)
         settings.setActiveModeID(nextID)
         if let nextID, let mode = modeStore.mode(forID: nextID) {
-            showNotice("Mode: \(mode.name)", for: 2.0, sound: nil)
+            showBackgroundNotice("Mode: \(mode.name)", for: 2.0, sound: nil)
         } else {
-            showNotice("Mode: Auto (match app)", for: 2.0, sound: nil)
+            showBackgroundNotice("Mode: Auto (match app)", for: 2.0, sound: nil)
         }
     }
 
@@ -746,11 +785,15 @@ final class DictationController {
     /// finalize synchronously enough that the CAF is complete and meta says
     /// .recorded; next launch's RecoveryScanner picks the transcript up.
     func prepareForTermination() {
-        if case .recording = coordinator.state {
+        switch coordinator.state {
+        case .warming, .recording:
             Log.session.info("terminating — finalizing active dictation")
             coordinator.finalizeForSleep()
+        default:
+            break
         }
-        audioDucker.restore()
+        engine.stop()
+        cancelDuckAndRestore()
         restoreMicrophoneAfterDictationIfNeeded()
     }
 
@@ -765,25 +808,32 @@ final class DictationController {
     }
 
     func pasteLastTranscript() {
+        switch coordinator.state {
+        case .warming, .recording, .finalizing, .inserting:
+            return
+        default:
+            break
+        }
         guard let text = lastTranscriptForPaste() else {
             // A silent no-op reads as a broken menu item.
             showNotice("Nothing to paste yet — dictate something first", for: 2.5, sound: nil)
             return
         }
         Task { @MainActor [weak self] in
+            guard let self else { return }
             let app = NSWorkspace.shared.frontmostApplication
             let context = DictationContext(
                 targetAppBundleID: app?.bundleIdentifier,
                 targetAppName: app?.localizedName,
                 targetPID: app?.processIdentifier
             )
-            switch await InsertionCoordinator().insert(text, context: context) {
+            switch await self.insertionCoordinator.insert(text, context: context) {
             case .inserted:
                 break
             case .fellBackToClipboard, .frontmostChanged:
-                self?.showNotice("Copied — press ⌘V to paste", for: 3.0, sound: nil)
+                self.showNotice("Copied — press ⌘V to paste", for: 3.0, sound: nil)
             case .blockedSecureField:
-                self?.showNotice("Secure input is on — can't paste here", for: 3.0, sound: nil)
+                self.showNotice("Secure input is on — can't paste here", for: 3.0, sound: nil)
             }
         }
     }
@@ -795,6 +845,13 @@ final class DictationController {
     private static let correctionHold: TimeInterval = 1.5
     private var correctionHoldUntil = Date.distantPast
     private var correctionDeferral: DispatchWorkItem?
+    private var correctionClearWorkItem: DispatchWorkItem?
+
+    private func cancelDuckAndRestore() {
+        duckTask?.cancel()
+        duckTask = nil
+        audioDucker.restore()
+    }
 
     private func bind() {
         coordinator.$state
@@ -852,12 +909,15 @@ final class DictationController {
                 self.correctionHoldUntil = Date().addingTimeInterval(hold)
                 // Clear it ourselves once the sweep has run, so the pill does not
                 // carry the last dictation's words into the next one.
-                DispatchQueue.main.asyncAfter(deadline: .now() + hold) { [weak self] in
+                self.correctionClearWorkItem?.cancel()
+                let clearWork = DispatchWorkItem { [weak self] in
                     guard let self, self.coordinator.partialTranscript.isEmpty else { return }
                     self.hud.model.partial = ""
                     self.hud.model.corrected = ""
                     self.hud.model.correction = []
                 }
+                self.correctionClearWorkItem = clearWork
+                DispatchQueue.main.asyncAfter(deadline: .now() + hold, execute: clearWork)
             }
             .store(in: &cancellables)
     }
@@ -890,15 +950,34 @@ final class DictationController {
         case .warming:
             correctionDeferral?.cancel()
             correctionDeferral = nil
+            correctionClearWorkItem?.cancel()
+            correctionClearWorkItem = nil
             correctionHoldUntil = .distantPast
+            duckTask?.cancel()
+            duckTask = nil
             sessionStartedAt = Date()
-            let settings = SettingsStore()
-            if settings.duckAudioWhileDictating {
-                audioDucker.duck(targetLevel: settings.audioDuckingLevel)
-            }
             // Hands-free starts straight into a locked session — play the lock
             // earcon once instead of firing .start followed immediately by .lock.
+            // Play the earcon BEFORE ducking/muting output so it remains audible.
             earcons.play(pendingHandsFreeEarcon ? .lock : .start)
+            let settings = SettingsStore()
+            if settings.duckAudioWhileDictating {
+                let targetLevel = settings.audioDuckingLevel
+                if settings.soundsEnabled {
+                    duckTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 120_000_000)
+                        guard !Task.isCancelled, let self else { return }
+                        switch self.coordinator.state {
+                        case .warming, .recording:
+                            self.audioDucker.duck(targetLevel: targetLevel)
+                        default:
+                            break
+                        }
+                    }
+                } else {
+                    audioDucker.duck(targetLevel: targetLevel)
+                }
+            }
             hud.repositionToActiveScreen() // follow the dictation display (audit L14)
             setPill(.listening(locked: pendingHandsFreeEarcon))
             startElapsedTimer()
@@ -913,7 +992,7 @@ final class DictationController {
             onStatusItemState?(.listening)
 
         case .finalizing:
-            audioDucker.restore()
+            cancelDuckAndRestore()
             earcons.play(.stop)
             stopElapsedTimer()
             setPill(.processing)
@@ -926,7 +1005,7 @@ final class DictationController {
 
         case .done(let outcome):
             pendingHandsFreeEarcon = false
-            audioDucker.restore()
+            cancelDuckAndRestore()
             restoreMicrophoneAfterDictationIfNeeded()
             clearSlowTimer()
             onStatusItemState?(.idle)
@@ -949,7 +1028,7 @@ final class DictationController {
 
         case .cancelled:
             pendingHandsFreeEarcon = false
-            audioDucker.restore()
+            cancelDuckAndRestore()
             restoreMicrophoneAfterDictationIfNeeded()
             clearSlowTimer()
             stopElapsedTimer()
@@ -963,7 +1042,7 @@ final class DictationController {
 
         case .failed(let failure):
             pendingHandsFreeEarcon = false
-            audioDucker.restore()
+            cancelDuckAndRestore()
             restoreMicrophoneAfterDictationIfNeeded()
             clearSlowTimer()
             stopElapsedTimer()

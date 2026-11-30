@@ -149,6 +149,7 @@ struct ModesView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .accessibilityLabel("Edit \(mode.name)")
                     }
 
                     if !mode.isBuiltIn {
@@ -306,16 +307,17 @@ struct ModesView: View {
     }
 
     private func runningRegularApps() -> [(bundleID: String, name: String)] {
-        let existing = Set(appRules.map { $0.bundleID.lowercased() })
+        var seen = Set(appRules.map { $0.bundleID.lowercased() })
         return NSWorkspace.shared.runningApplications
             .filter { $0.activationPolicy == .regular }
             .compactMap { app -> (bundleID: String, name: String)? in
                 guard let bid = app.bundleIdentifier,
                       let name = app.localizedName,
-                      bid != Bundle.main.bundleIdentifier,
-                      !existing.contains(bid.lowercased()) else {
+                      bid != Bundle.main.bundleIdentifier else {
                     return nil
                 }
+                let lowered = bid.lowercased()
+                guard seen.insert(lowered).inserted else { return nil }
                 return (bundleID: bid, name: name)
             }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
@@ -329,6 +331,10 @@ struct ModesView: View {
         guard panel.runModal() == .OK, let url = panel.url,
               let bundle = Bundle(url: url),
               let bundleID = bundle.bundleIdentifier else {
+            return
+        }
+        // Preserve an existing rule's chosen mode instead of silently overwriting it.
+        if appRules.contains(where: { $0.bundleID.caseInsensitiveCompare(bundleID) == .orderedSame }) {
             return
         }
         let appName = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
@@ -352,11 +358,19 @@ private struct ModeEditorSheet: View {
     @State private var allowsTransformative: Bool
     @State private var pinned: Bool
 
-    private static let iconChoices: [String] = [
-        "sparkles", "envelope.fill", "bubble.left.and.bubble.right.fill",
-        "message.fill", "chevron.left.forwardslash.chevron.right",
-        "list.bullet", "doc.text.fill", "globe", "pencil.and.outline",
-        "terminal.fill", "checklist", "bolt.fill"
+    private static let iconChoices: [(symbol: String, label: String)] = [
+        ("sparkles", "Sparkles"),
+        ("envelope.fill", "Email"),
+        ("bubble.left.and.bubble.right.fill", "Work chat"),
+        ("message.fill", "Message"),
+        ("chevron.left.forwardslash.chevron.right", "Code"),
+        ("list.bullet", "Bullet list"),
+        ("doc.text.fill", "Document"),
+        ("globe", "Globe"),
+        ("pencil.and.outline", "Writing"),
+        ("terminal.fill", "Terminal"),
+        ("checklist", "Checklist"),
+        ("bolt.fill", "Quick action"),
     ]
 
     init(existing: WritingMode?, onSave: @escaping (WritingMode) -> Void) {
@@ -392,20 +406,23 @@ private struct ModeEditorSheet: View {
                     .font(JotUI.TypeScale.labelSmall())
                     .foregroundStyle(.secondary)
                 LazyVGrid(columns: Array(repeating: GridItem(.fixed(32), spacing: 8), count: 6), alignment: .leading, spacing: 8) {
-                    ForEach(Self.iconChoices, id: \.self) { symbol in
+                    ForEach(Self.iconChoices, id: \.symbol) { choice in
                         Button {
-                            icon = symbol
+                            icon = choice.symbol
                         } label: {
-                            Image(systemName: symbol)
+                            Image(systemName: choice.symbol)
                                 .font(.system(size: 13))
                                 .frame(width: 28, height: 28)
                                 .background(
                                     RoundedRectangle(cornerRadius: 6)
-                                        .fill(icon == symbol ? JotUI.Colors.primary : JotUI.Colors.surfaceContainer)
+                                        .fill(icon == choice.symbol ? JotUI.Colors.primary : JotUI.Colors.surfaceContainer)
                                 )
-                                .foregroundStyle(icon == symbol ? JotUI.Colors.onPrimary : JotUI.Colors.onSurface)
+                                .foregroundStyle(icon == choice.symbol ? JotUI.Colors.onPrimary : JotUI.Colors.onSurface)
                         }
                         .buttonStyle(.plain)
+                        .help(choice.label)
+                        .accessibilityLabel("\(choice.label) icon")
+                        .accessibilityAddTraits(icon == choice.symbol ? .isSelected : [])
                     }
                 }
             }
@@ -449,7 +466,7 @@ private struct ModeEditorSheet: View {
                     onSave(result)
                     dismiss()
                 }
-                .keyboardShortcut(.defaultAction)
+                .keyboardShortcut(.return, modifiers: .command)
                 .disabled(!canSave)
             }
         }

@@ -61,18 +61,19 @@ public struct DictionaryStore: Sendable {
     public func add(term: String, misspelling: String? = nil, isSnippet: Bool = false) -> Bool {
         let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanMisspelling = misspelling?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedMisspelling = (cleanMisspelling?.isEmpty == false) ? cleanMisspelling : nil
         if !isSnippet {
             guard (1...60).contains(trimmed.count) else { return false }
         } else {
             guard !trimmed.isEmpty else { return false }
-            guard let m = cleanMisspelling, !m.isEmpty else { return false }
+            guard let m = normalizedMisspelling, !m.isEmpty else { return false }
         }
         var current = entries()
         
         let matchCheck: (DictionaryEntry) -> Bool
         if isSnippet {
             // For snippets, prevent duplicate triggers
-            let trigger = cleanMisspelling?.lowercased() ?? ""
+            let trigger = normalizedMisspelling?.lowercased() ?? ""
             matchCheck = { ($0.misspelling?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "") == trigger && ($0.isSnippet == true) }
         } else {
             matchCheck = { $0.term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == trimmed.lowercased() && ($0.isSnippet != true) }
@@ -80,7 +81,7 @@ public struct DictionaryStore: Sendable {
         
         guard !current.contains(where: matchCheck) else { return false }
         
-        current.append(DictionaryEntry(term: trimmed, misspelling: cleanMisspelling, isSnippet: isSnippet ? true : nil))
+        current.append(DictionaryEntry(term: trimmed, misspelling: normalizedMisspelling, isSnippet: isSnippet ? true : nil))
         save(current)
         return true
     }

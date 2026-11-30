@@ -523,6 +523,7 @@ private struct MicScreen: View {
     @State private var level: Float = 0
     @State private var meter: AudioCaptureEngine?
     @State private var meterStartTask: Task<Void, Never>?
+    @State private var scratchURL: URL?
     @State private var heard = false
     @State private var advancing = false
     @State private var speechFrames = 0
@@ -662,10 +663,15 @@ private struct MicScreen: View {
             }
         }
         .onAppear {
+            AudioInputDevices.startMonitoringDefaultChanges()
             inputs = AudioInputDevices.list()
             selectedInput = AudioInputDevices.currentDefaultID()
         }
         .onReceive(NotificationCenter.default.publisher(for: .jotDefaultInputChanged).receive(on: RunLoop.main)) { _ in
+            inputs = AudioInputDevices.list()
+            selectedInput = AudioInputDevices.currentDefaultID()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .jotAudioDevicesChanged).receive(on: RunLoop.main)) { _ in
             inputs = AudioInputDevices.list()
             selectedInput = AudioInputDevices.currentDefaultID()
         }
@@ -744,12 +750,15 @@ private struct MicScreen: View {
                 maxLevel = max(maxLevel, value)
             }
         }
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("onboarding-mic-test.caf")
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("onboarding-mic-test-\(UUID().uuidString).caf")
+        scratchURL = scratch
         meter = engine
         meterStartTask = Task { @MainActor in
             try? await engine.start(writingTo: scratch)
             if Task.isCancelled {
                 engine.cancel()
+                try? FileManager.default.removeItem(at: scratch)
             }
         }
     }
@@ -757,15 +766,16 @@ private struct MicScreen: View {
     private func stopMeter() {
         meterStartTask?.cancel()
         meterStartTask = nil
-        // Fire-and-forget: the meter's audio is a scratch file nobody reads, and
-        // the screen must never wait on teardown.
         if let engine = meter {
-            Task.detached(priority: .utility) { _ = await engine.stop() }
+            meter = nil
+            engine.cancel()
         }
-        meter = nil
         deadCheck?.invalidate()
         deadCheck = nil
-        try? FileManager.default.removeItem(at: FileManager.default.temporaryDirectory.appendingPathComponent("onboarding-mic-test.caf"))
+        if let scratch = scratchURL {
+            scratchURL = nil
+            try? FileManager.default.removeItem(at: scratch)
+        }
     }
 }
 
@@ -773,6 +783,7 @@ private struct AccessibilityScreen: View {
     let onNext: () -> Void
     @State private var granted = AXIsProcessTrusted()
     @State private var pollTimer: Timer?
+    @State private var slowGrantTimer: Timer?
     @State private var slowGrant = false
 
     var body: some View {
@@ -792,6 +803,7 @@ private struct AccessibilityScreen: View {
             }
         }
         .onAppear {
+            pollTimer?.invalidate()
             pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
                 Task { @MainActor in
                     let trusted = AXIsProcessTrusted()
@@ -807,13 +819,22 @@ private struct AccessibilityScreen: View {
                     granted = trusted
                 }
             }
-            Timer.scheduledTimer(withTimeInterval: 10, repeats: false) { _ in
+            slowGrantTimer?.invalidate()
+            slowGrantTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: false) { _ in
                 Task { @MainActor in slowGrant = true }
             }
         }
-        .onDisappear {
-            pollTimer?.invalidate()
+        .onDisappear(perform: stopTimers)
+        .onReceive(NotificationCenter.default.publisher(for: .onboardingWindowClosed)) { _ in
+            stopTimers()
         }
+    }
+
+    private func stopTimers() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+        slowGrantTimer?.invalidate()
+        slowGrantTimer = nil
     }
 }
 
@@ -858,6 +879,7 @@ private struct GlobeKeyScreen: View {
             }
         }
         .onAppear {
+            pollTimer?.invalidate()
             pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
                 Task { @MainActor in
                     fixed = !FnUsageAdvisor.currentGlobeKeyAction().conflictsWithFnHotkey
@@ -866,6 +888,11 @@ private struct GlobeKeyScreen: View {
         }
         .onDisappear {
             pollTimer?.invalidate()
+            pollTimer = nil
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .onboardingWindowClosed)) { _ in
+            pollTimer?.invalidate()
+            pollTimer = nil
         }
     }
 }
@@ -874,7 +901,7 @@ private struct GlobeKeyScreen: View {
 /// with the user's ACTUAL configured key, before the hands-on Try It.
 private struct HowToScreen: View {
     let onNext: () -> Void
-    private let keyName = SettingsStore().hotkeyKey.displayName
+    private let keyName = SettingsStore().dictationTrigger.displayName
 
     var body: some View {
         ScreenScaffold("Talk to Sayo.", "Three gestures — that's the whole product.") {
@@ -939,7 +966,7 @@ private struct TryItScreen: View {
     @State private var revealClean: String?
     @State private var fetchTask: Task<Void, Never>?
 
-    private let keyName = SettingsStore().hotkeyKey.displayName
+    private let keyName = SettingsStore().dictationTrigger.displayName
     private var hasWords: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -1102,7 +1129,7 @@ private struct DoneScreen: View {
         : true
 
     var body: some View {
-        ScreenScaffold("You're set.", "Sayo lives in your menu bar now. Hold \(SettingsStore().hotkeyKey.displayName) anywhere and start talking.") {
+        ScreenScaffold("You're set.", "Sayo lives in your menu bar now. Hold \(SettingsStore().dictationTrigger.displayName) anywhere and start talking.") {
             VStack(spacing: JotUI.Spacing.m) {
                 // Same voice as the scaffold's subtitle — two type sizes on the
                 // page total (display + body), never three.

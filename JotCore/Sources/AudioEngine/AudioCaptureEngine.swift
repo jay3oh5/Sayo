@@ -66,6 +66,7 @@ public final class AudioCaptureEngine: AudioCapturing {
     private let lifecycleQueue = DispatchQueue(label: "com.ammaar.jot.audio.lifecycle", qos: .userInitiated)
     private let stateLock = NSLock()
     private var framesWritten: Int64 = 0
+    private var stopping = false
     private var stopped = false
     private var startedAt: Date?
     private var gapMarkers: [Double] = []
@@ -108,9 +109,7 @@ public final class AudioCaptureEngine: AudioCapturing {
     private var inputBufferPool: BufferPool?
     private var outputBufferPool: BufferPool?
 
-    // Level metering (throttled to ~30Hz)
-    private var levelAccumulator: Float = 0
-    private var levelSampleCount = 0
+    // Level metering
     private var peakLevel: Float = 0
     /// The authoritative peak: computed on the WRITE queue from the converted
     /// buffer, which is 16kHz mono Int16 by construction. No hardware change, no
@@ -183,12 +182,14 @@ public final class AudioCaptureEngine: AudioCapturing {
         stateLock.lock()
         pcmSink = pcmSink0
         framesWritten = 0
+        stopping = false
         stopped = false
         gapMarkers = []
         startedAt = Date()
         peakLevel = 0
         writtenPeakLevel = 0
         meteringDidRun = false
+        meteringBlindReported = false
         writtenPeakDidRun = false
         firstBufferLogged = false
         startedClock = startClock
@@ -219,9 +220,13 @@ public final class AudioCaptureEngine: AudioCapturing {
     }
 
     public func stop() async -> AudioCaptureResult {
-        let alreadyStopped = withStateLock { stopped }
+        let shouldStop = withStateLock { () -> Bool in
+            guard !stopped, !stopping else { return false }
+            stopping = true
+            return true
+        }
 
-        if !alreadyStopped {
+        if shouldStop {
             let isRunning = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
                 lifecycleQueue.async { [self] in
                     if let configObserver = self.configObserver {
@@ -241,7 +246,8 @@ public final class AudioCaptureEngine: AudioCapturing {
                     Log.audio.info("tail drained: +\(Double(recovered) / self.targetFormat.sampleRate * 1000, format: .fixed(precision: 0))ms of speech that used to be discarded")
                 }
             }
-            // Mark stopped before teardown so any queued config-change rebuild exits immediately.
+            // Tear down the engine on lifecycleQueue (stopping == true already
+            // prevents any queued config-change rebuild from restarting it).
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 lifecycleQueue.async { [self] in
                     self.tearDownEngine()
@@ -323,7 +329,8 @@ public final class AudioCaptureEngine: AudioCapturing {
     /// Tears down the capture graph immediately without waiting for tail audio.
     /// Used to cleanly discard prewarmed or cancelled capture graphs.
     public func cancel() {
-        withStateLock { stopped = true; pcmSink = nil }
+        withStateLock { stopping = true; stopped = true; pcmSink = nil }
+        resumeTailWaiter()
         lifecycleQueue.async { [weak self] in
             self?.tearDownEngine()
         }
@@ -478,13 +485,13 @@ public final class AudioCaptureEngine: AudioCapturing {
     }
 
     private func handleConfigurationChange() {
-        let (isStopped, frames) = withStateLock { (stopped, framesWritten) }
-        guard !isStopped else { return }
+        let (isHalting, frames) = withStateLock { (stopped || stopping, framesWritten) }
+        guard !isHalting else { return }
 
         lifecycleQueue.async { [weak self] in
             guard let self else { return }
-            // stop() may have completed while this rebuild was queued (audit L2).
-            guard !self.withStateLock({ self.stopped }) else { return }
+            // stop() or cancel() may have begun while this rebuild was queued (audit L2).
+            guard !self.withStateLock({ self.stopped || self.stopping }) else { return }
             // The notification means "the engine stopped because its configuration
             // changed". If our engine is in fact still running (spurious/self-induced
             // notification), there is nothing to rebuild.
@@ -616,7 +623,8 @@ public final class AudioCaptureEngine: AudioCapturing {
                 // deadlocks the moment the sink touches anything that takes it.
                 // `out` is interleaved mono Int16, so channel 0 is one contiguous
                 // block and frameLength * 2 is the exact byte count.
-                if let sink = self.pcmSink, let bytes = Self.pcmBytes(from: out) {
+                let sink = self.withStateLock { self.pcmSink }
+                if let sink, let bytes = Self.pcmBytes(from: out) {
                     sink(bytes)
                 }
             } catch {
@@ -646,14 +654,9 @@ public final class AudioCaptureEngine: AudioCapturing {
             reportMeteringBlind(buffer)
             return
         }
-        levelAccumulator += rms
-        levelSampleCount += 1
         // Compressive curve: quiet speech lands mid-range instead of hugging the
         // floor, loud speech saturates gracefully — the bars feel ALIVE.
-        let averageRMS = levelAccumulator / Float(levelSampleCount)
-        let level = AudioLevelCurve.level(fromRMS: averageRMS)
-        levelAccumulator = 0
-        levelSampleCount = 0
+        let level = AudioLevelCurve.level(fromRMS: rms)
         stateLock.lock()
         peakLevel = max(peakLevel, level)
         meteringDidRun = true
@@ -672,11 +675,12 @@ public final class AudioCaptureEngine: AudioCapturing {
             return rms
         }
         if let ints = buffer.int16ChannelData?[0] {
-            var floats = [Float](repeating: 0, count: count)
-            vDSP_vflt16(ints, 1, &floats, 1, vDSP_Length(count))
-            var rms: Float = 0
-            vDSP_rmsqv(floats, 1, &rms, vDSP_Length(count))
-            return rms / 32_768.0
+            var sumSquares: Double = 0
+            for index in 0..<count {
+                let sample = Double(ints[index])
+                sumSquares += sample * sample
+            }
+            return Float(sqrt(sumSquares / Double(count)) / 32_768.0)
         }
         return nil
     }

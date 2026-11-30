@@ -102,38 +102,49 @@ public actor LiveTranscriptionSession {
     /// Connects, handshakes, and opens the pumps. Throws if the socket or the
     /// credential is refused — the caller falls back to the batch path.
     public func start(setupTimeout: TimeInterval = 5.0) async throws {
-        try await transport.connect()
-        try await transport.send(LiveProtocol.setupFrame(setup))
+        guard !closed else { throw LiveError.aborted }
+        do {
+            try await transport.connect()
+            guard !closed else { throw LiveError.aborted }
+            try await transport.send(LiveProtocol.setupFrame(setup))
+            guard !closed else { throw LiveError.aborted }
 
-        // Wait for setupComplete before streaming. Audio arriving meanwhile is
-        // already accumulating in the ring, so nothing is lost by waiting.
-        //
-        // Every receive is raced against the clock. Checking the deadline only
-        // between receives would not bound anything: a socket that connects and
-        // then says nothing — a proxy holding the upgrade, a server that accepted
-        // the TCP connection and stalled — parks here for the transport's own
-        // 30s timeout, and dictation cannot fall back to the batch path until
-        // this returns. The bound has to be on the wait itself.
-        let deadline = Date().addingTimeInterval(setupTimeout)
-        while Date() < deadline {
-            let remaining = deadline.timeIntervalSinceNow
-            guard remaining > 0 else { break }
-            let frame = try await Self.receive(from: transport, within: remaining)
-            guard let event = LiveProtocol.decode(frame) else { continue }
-            switch event {
-            case .setupComplete:
-                didSetup = true
-            case .failed(let why):
-                throw LiveError.refused(why)
-            default:
-                continue
+            // Wait for setupComplete before streaming. Audio arriving meanwhile is
+            // already accumulating in the ring, so nothing is lost by waiting.
+            //
+            // Every receive is raced against the clock. Checking the deadline only
+            // between receives would not bound anything: a socket that connects and
+            // then says nothing — a proxy holding the upgrade, a server that accepted
+            // the TCP connection and stalled — parks here for the transport's own
+            // 30s timeout, and dictation cannot fall back to the batch path until
+            // this returns. The bound has to be on the wait itself.
+            let deadline = Date().addingTimeInterval(setupTimeout)
+            while !closed, Date() < deadline {
+                let remaining = deadline.timeIntervalSinceNow
+                guard remaining > 0 else { break }
+                let frame = try await Self.receive(from: transport, within: remaining)
+                guard !closed else { throw LiveError.aborted }
+                guard let event = LiveProtocol.decode(frame) else { continue }
+                switch event {
+                case .setupComplete:
+                    didSetup = true
+                case .failed(let why):
+                    throw LiveError.refused(why)
+                default:
+                    continue
+                }
+                break
             }
-            break
-        }
-        guard didSetup else { throw LiveError.setupTimedOut }
+            guard !closed else { throw LiveError.aborted }
+            guard didSetup else { throw LiveError.setupTimedOut }
 
-        try await transport.send(LiveProtocol.activityStartFrame())
-        startPumps()
+            try await transport.send(LiveProtocol.activityStartFrame())
+            guard !closed else { throw LiveError.aborted }
+            startPumps()
+        } catch {
+            close()
+            throw error
+        }
     }
 
     /// Races a receive against a deadline. Returns the frame, or throws
@@ -372,4 +383,5 @@ public actor LiveTranscriptionSession {
 public enum LiveError: Error, Equatable {
     case refused(String)
     case setupTimedOut
+    case aborted
 }

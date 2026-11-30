@@ -225,13 +225,17 @@ public struct ModeStore: Sendable {
         allowsTransformativeRewrite: Bool = true,
         pinned: Bool = true
     ) -> WritingMode? {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = name
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedInstruction = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedIcon = icon.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty, !trimmedInstruction.isEmpty else { return nil }
         let mode = WritingMode(
             id: UUID().uuidString,
             name: String(trimmedName.prefix(40)),
-            icon: icon.isEmpty ? "sparkles" : icon,
+            icon: trimmedIcon.isEmpty ? "sparkles" : trimmedIcon,
             instruction: String(trimmedInstruction.prefix(600)),
             isBuiltIn: false,
             allowsTransformativeRewrite: allowsTransformativeRewrite,
@@ -246,12 +250,17 @@ public struct ModeStore: Sendable {
 
     @discardableResult
     public func updateMode(_ updated: WritingMode) -> Bool {
-        let trimmedName = updated.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = updated.name
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else { return false }
         var current = modes()
         guard let idx = current.firstIndex(where: { $0.id == updated.id }) else { return false }
         var clean = updated
         clean.name = String(trimmedName.prefix(40))
+        let trimmedIcon = updated.icon.trimmingCharacters(in: .whitespacesAndNewlines)
+        clean.icon = trimmedIcon.isEmpty ? "sparkles" : trimmedIcon
         clean.instruction = String(updated.instruction.trimmingCharacters(in: .whitespacesAndNewlines).prefix(600))
         // Built-in status and verbatim cleanup-bypass flag stay canonical.
         clean.isBuiltIn = current[idx].isBuiltIn
@@ -312,7 +321,7 @@ public struct ModeStore: Sendable {
     public func setAppRule(bundleID: String, appName: String, modeID: String) {
         let trimmedBundle = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedApp = appName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedBundle.isEmpty else { return }
+        guard !trimmedBundle.isEmpty, modes().contains(where: { $0.id == modeID }) else { return }
         var rules = appRules()
         let resolvedName = trimmedApp.isEmpty ? trimmedBundle : trimmedApp
         if let idx = rules.firstIndex(where: { $0.bundleID.caseInsensitiveCompare(trimmedBundle) == .orderedSame }) {

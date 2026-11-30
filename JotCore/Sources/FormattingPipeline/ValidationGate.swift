@@ -128,19 +128,33 @@ public enum ValidationGate {
     }
 
     static func normalize(_ text: String) -> String {
-        var s = text.lowercased()
-        for (word, digit) in numberWords {
-            s = s.replacingOccurrences(of: "\\b\(word)\\b", with: digit, options: .regularExpression)
+        let lowered = text.lowercased()
+        let matches = numberWordRegex.matches(in: lowered, range: NSRange(lowered.startIndex..., in: lowered))
+        guard !matches.isEmpty else { return lowered }
+        var out = ""
+        out.reserveCapacity(lowered.count)
+        var cursor = lowered.startIndex
+        for match in matches {
+            guard let range = Range(match.range, in: lowered) else { continue }
+            out.append(contentsOf: lowered[cursor..<range.lowerBound])
+            let word = String(lowered[range])
+            out.append(numberWordMap[word] ?? word)
+            cursor = range.upperBound
         }
-        return s
+        out.append(contentsOf: lowered[cursor...])
+        return out
     }
 
-    private static let numberWords: [(String, String)] = [
-        ("zero", "0"), ("one", "1"), ("two", "2"), ("three", "3"), ("four", "4"),
-        ("five", "5"), ("six", "6"), ("seven", "7"), ("eight", "8"), ("nine", "9"),
-        ("ten", "10"), ("eleven", "11"), ("twelve", "12"), ("twenty", "20"),
-        ("thirty", "30"), ("forty", "40"), ("fifty", "50"), ("hundred", "100"),
+    private static let numberWordMap: [String: String] = [
+        "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+        "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+        "ten": "10", "eleven": "11", "twelve": "12", "twenty": "20",
+        "thirty": "30", "forty": "40", "fifty": "50", "hundred": "100",
     ]
+
+    private static let numberWordRegex = try! NSRegularExpression(
+        pattern: #"\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|thirty|forty|fifty|hundred)\b"#
+    )
 
     static func trigramSimilarity(_ a: String, _ b: String) -> Double {
         let ta = trigrams(a), tb = trigrams(b)

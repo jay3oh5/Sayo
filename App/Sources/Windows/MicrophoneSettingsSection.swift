@@ -47,12 +47,15 @@ final class MicTestController: ObservableObject {
     private var playbackTimer: Timer?
     private var tempFileURL: URL?
     private var previousSystemDeviceUID: String?
+    private var isStarting = false
 
-    var isBusy: Bool { phase != .idle }
+    var isBusy: Bool { phase != .idle || isStarting }
 
     func toggle() {
         switch phase {
         case .idle:
+            guard !isStarting else { return }
+            isStarting = true
             Task { @MainActor in
                 await startRecording()
             }
@@ -66,6 +69,7 @@ final class MicTestController: ObservableObject {
     }
 
     func stopAndCleanup() {
+        isStarting = false
         countdownTask?.cancel()
         countdownTask = nil
         playbackTimer?.invalidate()
@@ -89,6 +93,7 @@ final class MicTestController: ObservableObject {
     }
 
     private func startRecording() async {
+        defer { isStarting = false }
         errorMessage = nil
 
         guard await ensureMicrophonePermission() else {
@@ -96,6 +101,7 @@ final class MicTestController: ObservableObject {
             phase = .idle
             return
         }
+        guard isStarting else { return }
 
         // Apply highest-priority connected mic via system default (no AUHAL pinning).
         let settings = SettingsStore()
@@ -106,6 +112,10 @@ final class MicTestController: ObservableObject {
             AudioInputDevices.setDefault(id: target.id)
             // Let CoreAudio settle the route before AudioCaptureEngine opens inputNode.
             try? await Task.sleep(nanoseconds: 120_000_000)
+        }
+        guard isStarting else {
+            restorePreviousMicIfNeeded()
+            return
         }
 
         let url = FileManager.default.temporaryDirectory
@@ -134,6 +144,12 @@ final class MicTestController: ObservableObject {
             Log.audio.error("MicTestController: capture start failed: \(String(describing: error), privacy: .public)")
             stopAndCleanup()
             errorMessage = "Could not start microphone test — check that your mic is connected."
+            return
+        }
+        guard isStarting, captureEngine === engine else {
+            engine.cancel()
+            restorePreviousMicIfNeeded()
+            removeTempFile()
             return
         }
 

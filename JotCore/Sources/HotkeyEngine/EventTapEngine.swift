@@ -58,6 +58,12 @@ public final class EventTapEngine {
     /// (transcribing/inserting, or UI-started hands-free) so Esc still cancels
     /// (audit L8/L13 — the machine supported cancel, the tap never delivered it).
     private var externalSessionActive = false
+    /// Temporarily passes through all keyboard events while Settings is recording
+    /// a new shortcut so existing bindings do not swallow or fire mid-capture.
+    private var suspendedForRecording = false
+    /// Monotonic generation incremented on every start/stop so a thread racing
+    /// with stop() tears down immediately instead of leaking CFRunLoopRun().
+    private var runGeneration: UInt64 = 0
 
     private var tapThread: Thread?
     private var tapPort: CFMachPort?
@@ -92,6 +98,7 @@ public final class EventTapEngine {
                 chordTracker.dictationChord = shortcut
             }
             chordTracker.reset()
+            processor.reset()
         }
         lock.unlock()
     }
@@ -122,6 +129,19 @@ public final class EventTapEngine {
         lock.unlock()
     }
 
+    /// Suspends hotkey interception while the user is recording a new shortcut
+    /// in Settings so existing bindings pass through to the local key monitor.
+    public func setSuspendedForShortcutRecording(_ suspended: Bool) {
+        lock.lock()
+        suspendedForRecording = suspended
+        if suspended {
+            keyIsDown = false
+            chordTracker.reset()
+            processor.reset()
+        }
+        lock.unlock()
+    }
+
     /// Starts the tap. Returns false (state == .permissionDenied) without Accessibility trust.
     /// Safe to call again after the user grants Accessibility (onboarding flow).
     @discardableResult
@@ -137,13 +157,15 @@ public final class EventTapEngine {
             return running
         }
 
+        runGeneration &+= 1
+        let generation = runGeneration
         let ready = DispatchSemaphore(value: 0)
         // Hold a strong reference to `self` for the lifetime of the runloop thread
         // so the unretained CGEventTap callback pointer can never outlive `self`
         // while the tap is installed. `stop()` breaks the runloop and invalidates
         // the Mach port, letting the thread exit and release `self`.
         let thread = Thread {
-            self.threadMain(ready: ready)
+            self.threadMain(generation: generation, ready: ready)
         }
         thread.name = "com.ammaar.jot.eventtap"
         thread.qualityOfService = .userInteractive
@@ -168,12 +190,16 @@ public final class EventTapEngine {
             self?.healthTimer = nil
         }
         lock.lock()
+        runGeneration &+= 1
         let port = tapPort
         let loop = runLoop
         tapPort = nil
         runLoop = nil
         tapThread = nil
         _state = .stopped
+        keyIsDown = false
+        chordTracker.reset()
+        processor.reset()
         lock.unlock()
 
         if let port {
@@ -200,7 +226,7 @@ public final class EventTapEngine {
 
     // MARK: - Tap thread
 
-    private func threadMain(ready: DispatchSemaphore) {
+    private func threadMain(generation: UInt64, ready: DispatchSemaphore) {
         let mask: CGEventMask =
             (1 << CGEventType.flagsChanged.rawValue)
             | (1 << CGEventType.keyDown.rawValue)
@@ -221,8 +247,10 @@ public final class EventTapEngine {
         ) else {
             Log.hotkey.error("EventTapEngine: tap creation failed — Accessibility not granted")
             lock.lock()
-            _state = .permissionDenied
-            tapThread = nil
+            if runGeneration == generation {
+                _state = .permissionDenied
+                tapThread = nil
+            }
             lock.unlock()
             ready.signal()
             return
@@ -231,9 +259,17 @@ public final class EventTapEngine {
         let currentLoop = CFRunLoopGetCurrent()
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         CFRunLoopAddSource(currentLoop, source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
 
         lock.lock()
+        guard runGeneration == generation else {
+            // stop() was called while CGEvent.tapCreate was running — tear down immediately.
+            lock.unlock()
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+            ready.signal()
+            return
+        }
+        CGEvent.tapEnable(tap: tap, enable: true)
         tapPort = tap
         runLoop = currentLoop
         _state = .running
@@ -255,12 +291,22 @@ public final class EventTapEngine {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             lock.lock()
             let port = tapPort
+            // Clear potentially stale held-key/chord state from events missed while disabled.
+            keyIsDown = false
+            chordTracker.reset()
             lock.unlock()
             if let port {
                 CGEvent.tapEnable(tap: port, enable: true)
                 Log.hotkey.warning("EventTapEngine: tap disabled by \(type == .tapDisabledByTimeout ? "timeout" : "user input", privacy: .public) — re-enabled")
                 onTapRevived?()
             }
+            return Unmanaged.passUnretained(event)
+        }
+
+        lock.lock()
+        let isSuspended = suspendedForRecording
+        lock.unlock()
+        if isSuspended {
             return Unmanaged.passUnretained(event)
         }
 

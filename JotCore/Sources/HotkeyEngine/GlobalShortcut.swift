@@ -39,9 +39,26 @@ public struct GlobalShortcut: Codable, Equatable, Hashable, Sendable {
         flags.rawValue & relevantModifierMask
     }
 
-    /// Requires at least one standard modifier so bare typing keys cannot be hijacked.
+    /// Primary modifiers that do not collide with normal uppercase typing.
+    public static let primaryModifierMask: UInt64 =
+        CGEventFlags.maskCommand.rawValue
+        | CGEventFlags.maskAlternate.rawValue
+        | CGEventFlags.maskControl.rawValue
+
+    /// Virtual key codes for F1–F20 where Shift-only combinations are safe.
+    public static let functionKeyCodes: Set<Int64> = [
+        122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111,
+        105, 107, 113, 106, 64, 79, 80, 90
+    ]
+
+    /// Requires at least one primary modifier (⌘, ⌥, or ⌃) — or any modifier
+    /// with a function key (F1–F20) — so bare typing keys and Shift-uppercase
+    /// letters (e.g., `⇧A`, `⇧Space`) cannot be hijacked globally.
     public var isValidChord: Bool {
-        modifiers != 0
+        if (modifiers & Self.primaryModifierMask) != 0 {
+            return true
+        }
+        return modifiers != 0 && Self.functionKeyCodes.contains(keyCode)
     }
 
     public func matches(keyCode: Int64, flags: CGEventFlags) -> Bool {
@@ -118,6 +135,10 @@ public struct GlobalShortcut: Codable, Equatable, Hashable, Sendable {
         case 50: return "`"
         case 51: return "⌫"
         case 53: return "⎋"
+        case 64: return "F17"
+        case 79: return "F18"
+        case 80: return "F19"
+        case 90: return "F20"
         case 96: return "F5"
         case 97: return "F6"
         case 98: return "F7"
@@ -125,8 +146,12 @@ public struct GlobalShortcut: Codable, Equatable, Hashable, Sendable {
         case 100: return "F8"
         case 101: return "F9"
         case 103: return "F11"
+        case 105: return "F13"
+        case 106: return "F16"
+        case 107: return "F14"
         case 109: return "F10"
         case 111: return "F12"
+        case 113: return "F15"
         case 118: return "F4"
         case 120: return "F2"
         case 122: return "F1"
@@ -183,7 +208,7 @@ public enum SystemShortcutAdvisor {
         if !candidate.isValidChord {
             return ShortcutConflictWarning(
                 severity: .error,
-                message: "Include at least one modifier key (⌘, ⌥, ⌃, or ⇧)."
+                message: "Include ⌘, ⌥, or ⌃ (Shift alone would interfere with typing)."
             )
         }
         for existing in existingShortcuts where existing.shortcut == candidate {

@@ -311,14 +311,16 @@ public enum AudioInputDevices {
         }
     }
 
+    /// Precompiled regex matching colon- or underscore-delimited 4-hex-digit USB
+    /// VID:PID pairs such as `"...:1532:0531:..."` or `"USB_1532_0531"`.
+    private static let usbVIDPIDRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?:^|[:_\-\s])([0-9A-Fa-f]{4})[:_]([0-9A-Fa-f]{4})(?:$|[:_\-\s])"#
+    )
+
     /// Extracts a lowercase `xxxx:yyyy` USB vendor/product identifier from a
     /// CoreAudio device UID or model UID when present (e.g. `"1532:0531"`).
     public static func extractUSBVendorProductID(from raw: String?) -> String? {
-        guard let raw, !raw.isEmpty else { return nil }
-        // Match colon- or underscore-delimited 4-hex-digit pairs such as
-        // "...:1532:0531:..." or "USB_1532_0531" without matching longer hex strings.
-        let pattern = #"(?:^|[:_\-\s])([0-9A-Fa-f]{4})[:_]([0-9A-Fa-f]{4})(?:$|[:_\-\s])"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        guard let raw, !raw.isEmpty, let regex = usbVIDPIDRegex else { return nil }
         let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
         guard let match = regex.firstMatch(in: raw, range: range),
               match.numberOfRanges >= 3,

@@ -51,6 +51,23 @@ public extension GeminiClient {
         /// actually, no, 2pm"), formats spoken lists and adds paragraph breaks.
         case smart
     }
+
+    /// Validates a user-supplied Gemini model identifier so it can safely appear
+    /// inside a `v1beta/models/<id>` path without path traversal, query injection,
+    /// or whitespace corruption.
+    static func sanitizedModelName(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.count <= 128,
+              !trimmed.contains("..") else {
+            return nil
+        }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+        guard trimmed.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            return nil
+        }
+        return trimmed
+    }
 }
 
 /// Low-level Gemini API client. Uses non-streaming `generateContent`: the probe
@@ -256,7 +273,7 @@ public actor GeminiClient {
             // F5: per-minute throttles carry a short retryDelay — honor it once.
             if !isRetryAfter429, let delay = Self.retryDelaySeconds(from: data, headers: http), delay <= 8 {
                 Log.transcription.info("GeminiClient: 429 with retryDelay \(delay, format: .fixed(precision: 1))s — waiting once")
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 return try await post(path: path, body: body, endpoint: endpoint, deadline: deadline,
                                       modelLabel: modelLabel, modelIsInPath: modelIsInPath, isRetryAfter429: true)
             }

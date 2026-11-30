@@ -37,6 +37,7 @@ struct HistoryPane: View {
     @State private var showAllAttention = false
     @State private var confirmingDiscardAll = false
     @State private var exportFeedback: String?
+    @State private var exportFeedbackTask: Task<Void, Never>?
     @Environment(\.colorScheme) private var scheme
     private var grad: CGFloat { scheme == .dark ? 25 : 0 }
 
@@ -61,6 +62,10 @@ struct HistoryPane: View {
             }
         }
         .onAppear(perform: reloadAll)
+        .onDisappear {
+            exportFeedbackTask?.cancel()
+            exportFeedbackTask = nil
+        }
         // Live pane: dictations landing, retries draining, and deletions all
         // announce themselves — no polling, no guessed delays.
         .onReceive(
@@ -367,7 +372,9 @@ struct HistoryPane: View {
         .accessibilityElement(children: .combine)
         .contextMenu {
             Button("Copy") { copy(record) }
-            Button("Retry Transcription") { onRetry(record) }
+            if audioExists(record) || record.rawTranscript != nil {
+                Button("Retry Transcription") { onRetry(record) }
+            }
             Divider()
             Button("Delete", role: .destructive) {
                 store.delete(id: record.id, removeFolder: true)
@@ -490,13 +497,16 @@ struct HistoryPane: View {
             showExportFeedback("Exported!")
         } catch {
             Log.history.error("History export failed: \(error)")
+            showExportFeedback("Export failed")
         }
     }
 
     private func showExportFeedback(_ message: String) {
+        exportFeedbackTask?.cancel()
         exportFeedback = message
-        Task { @MainActor in
+        exportFeedbackTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
             if exportFeedback == message {
                 exportFeedback = nil
             }
@@ -550,6 +560,15 @@ struct HistoryPane: View {
         }
         attention = nextAttention
         groupedTimeline = groups
+
+        if let openDetail = detailRecord {
+            if let refreshed = fetched.first(where: { $0.id == openDetail.id })
+                ?? store.records(limit: 500).first(where: { $0.id == openDetail.id }) {
+                if refreshed != openDetail {
+                    detailRecord = refreshed
+                }
+            }
+        }
     }
 
 }
@@ -570,6 +589,7 @@ private struct RecordDetailSheet: View {
     @State private var showingAddWord = false
     @State private var dictTerm = ""
     @State private var dictMisspelling = ""
+    @State private var dictAddError: String?
     @State private var addedDictionaryBanner = false
 
     @State private var player: AVAudioPlayer?
@@ -609,6 +629,7 @@ private struct RecordDetailSheet: View {
                         isEditing = false
                     }
                     .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.return, modifiers: .command)
                     .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 } else {
                     Button {
@@ -623,6 +644,7 @@ private struct RecordDetailSheet: View {
                     Button {
                         dictTerm = ""
                         dictMisspelling = ""
+                        dictAddError = nil
                         showingAddWord = true
                     } label: {
                         Label(
@@ -671,7 +693,9 @@ private struct RecordDetailSheet: View {
             audioPlayerSection
 
             HStack(spacing: JotUI.Spacing.s) {
-                Button("Retry Transcription") { onRetry() }
+                if audioExists || record.rawTranscript != nil {
+                    Button("Retry Transcription") { onRetry() }
+                }
                 Spacer()
                 Button(role: .destructive) { onDelete() } label: {
                     Image(systemName: "trash")
@@ -710,8 +734,12 @@ private struct RecordDetailSheet: View {
 
             HStack {
                 Spacer()
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.defaultAction)
+                if isEditing {
+                    Button("Done") { dismiss() }
+                } else {
+                    Button("Done") { dismiss() }
+                        .keyboardShortcut(.defaultAction)
+                }
             }
         }
         .padding(JotUI.Spacing.l)
@@ -730,18 +758,31 @@ private struct RecordDetailSheet: View {
                 .font(JotUI.TypeScale.title(grad: grad))
             TextField("Word or phrase (e.g. Kubernetes)", text: $dictTerm)
                 .textFieldStyle(.roundedBorder)
+                .onChange(of: dictTerm) { _, _ in dictAddError = nil }
             TextField("Gemini hears it as… (optional)", text: $dictMisspelling)
                 .textFieldStyle(.roundedBorder)
+            if let dictAddError {
+                Text(dictAddError)
+                    .font(JotUI.TypeScale.labelSmall(grad: grad))
+                    .foregroundStyle(JotUI.Colors.error)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { showingAddWord = false }
                 Button("Add") {
+                    let trimmedTerm = dictTerm.trimmingCharacters(in: .whitespacesAndNewlines)
                     let misspelling = dictMisspelling.trimmingCharacters(in: .whitespacesAndNewlines)
-                    DictionaryStore().add(
-                        term: dictTerm,
+                    let added = DictionaryStore().add(
+                        term: trimmedTerm,
                         misspelling: misspelling.isEmpty ? nil : misspelling,
                         isSnippet: false
                     )
+                    guard added else {
+                        dictAddError = trimmedTerm.count > 60
+                            ? "Keep terms under 60 characters."
+                            : "Already in your dictionary."
+                        return
+                    }
                     showingAddWord = false
                     addedDictionaryBanner = true
                     Task { @MainActor in
@@ -859,6 +900,8 @@ private struct RecordDetailSheet: View {
                         }
                     )
                     .disabled(audioDuration <= 0)
+                    .accessibilityLabel("Audio position")
+                    .accessibilityValue("\(formatTime(currentTime)) of \(formatTime(audioDuration))")
                     .onChange(of: currentTime) { _, newValue in
                         if isScrubbing {
                             player?.currentTime = newValue
@@ -878,6 +921,7 @@ private struct RecordDetailSheet: View {
                         Text("2×").tag(Float(2.0))
                     }
                     .labelsHidden()
+                    .accessibilityLabel("Playback speed")
                     .controlSize(.small)
                     .frame(width: 68)
                     .onChange(of: playbackRate) { _, newRate in

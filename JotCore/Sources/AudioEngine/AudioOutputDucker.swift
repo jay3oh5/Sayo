@@ -78,6 +78,7 @@ public struct CoreAudioOutputHardware: AudioOutputHardware {
 
     public func isVirtualMainVolumeSettable(deviceID: AudioDeviceID) -> Bool {
         var address = virtualVolumeAddress()
+        guard AudioHardwareServiceHasProperty(deviceID, &address) else { return false }
         var settable: DarwinBoolean = false
         let status = AudioHardwareServiceIsPropertySettable(deviceID, &address, &settable)
         return status == noErr && settable.boolValue
@@ -109,6 +110,7 @@ public struct CoreAudioOutputHardware: AudioOutputHardware {
 
     public func isMuteSettable(deviceID: AudioDeviceID) -> Bool {
         var address = muteAddress()
+        guard AudioObjectHasProperty(deviceID, &address) else { return false }
         var settable: DarwinBoolean = false
         let status = AudioObjectIsPropertySettable(deviceID, &address, &settable)
         return status == noErr && settable.boolValue
@@ -174,12 +176,17 @@ public final class AudioOutputDucker: @unchecked Sendable {
             return
         }
 
+        // If the output device is already muted, leave it untouched so ducking
+        // and subsequent restore never disturb the user's mute state or unmute
+        // certain CoreAudio devices when restoring VirtualMainVolume.
+        if hardware.isMuted(deviceID: deviceID) == true {
+            return
+        }
+
         let clampedTarget = min(0.8, max(0.0, targetLevel))
 
         // If user chose Mute (0.0) and mute property is available, prefer mute directly.
         if clampedTarget <= 0.001, hardware.isMuteSettable(deviceID: deviceID) {
-            let currentlyMuted = hardware.isMuted(deviceID: deviceID) ?? false
-            guard !currentlyMuted else { return }
             if hardware.setMuted(true, deviceID: deviceID) {
                 savedState = .mute(deviceID: deviceID, originalMuted: false)
                 Log.audio.info("AudioOutputDucker: muted output device \(deviceID) during dictation")

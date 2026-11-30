@@ -87,9 +87,15 @@ public final class DictationCoordinator: ObservableObject {
     /// The in-flight transcription task — cancelled when the user cancels the
     /// session (audit L8: Esc previously left the network work running).
     private var inFlightTask: Task<Void, Never>?
+    /// Trailing-speech capture + engine.stop() task during `.finalizing`, tracked
+    /// so Esc can abort trailing capture immediately without stranding the mic.
+    private var finalizeTask: Task<Void, Never>?
+    private var finalizingCapture: AudioCapturing?
 
     /// Folder of the live session, if any — Delete All must not sweep it (audit L7).
     public var activeSessionFolder: URL? { session?.folder }
+    /// Snapshot of the current session's target app context, if any.
+    public var activeSessionContext: DictationContext? { session?.context }
 
     /// `didSet` rather than a teardown call at each exit, because there are a
     /// dozen places that clear this — four early returns in `completeFinalize`
@@ -529,29 +535,43 @@ public final class DictationCoordinator: ObservableObject {
         return min(Self.trailingRelativeCap, max(Self.trailingSpeechThreshold, relative))
     }
 
-    /// Immediate finalization path for system sleep: skips trailing-speech hold
-    /// so the CAF handle flushes and closes before macOS suspends the process.
+    /// Immediate finalization path for system sleep or app termination: skips
+    /// trailing-speech hold so the CAF handle flushes and closes cleanly, and
+    /// cancels cleanly if the engine was still warming up.
     public func finalizeForSleep() {
+        if case .warming = state {
+            cancelSession(hint: nil)
+            return
+        }
         finalizeSession(skipTrailingCapture: true)
     }
 
     private func finalizeSession(skipTrailingCapture: Bool = false) {
-        guard session != nil else { return }
+        guard let activeSession = session else { return }
         // The machine decides first; side effects only on an ACCEPTED finalize
         // (same pattern as cancelSession, audit #10). A second stop while a
         // session is in flight must not stop capture or clobber meta.
         guard apply(.finalize) else { return }
         stopCapTimers()
+        let sessionID = activeSession.id
         let engine = capture
         capture = nil
+        finalizingCapture = engine
         let wasSpeaking = !skipTrailingCapture && latestLevel >= currentTrailingThreshold()
         micLevel = 0
-        Task { @MainActor [weak self] in
+        finalizeTask?.cancel()
+        finalizeTask = Task { @MainActor [weak self] in
             if wasSpeaking, let engine {
                 await self?.captureTrailingSpeech(from: engine)
             }
+            guard !Task.isCancelled, let self else { return }
             let result = await engine?.stop() ?? AudioCaptureResult(framesWritten: 0, durationSeconds: 0)
-            self?.completeFinalize(result: result)
+            guard !Task.isCancelled else { return }
+            if self.finalizingCapture === engine {
+                self.finalizingCapture = nil
+            }
+            self.finalizeTask = nil
+            self.completeFinalize(sessionID: sessionID, result: result)
         }
     }
 
@@ -571,8 +591,9 @@ public final class DictationCoordinator: ObservableObject {
             // about hearing whether they are still talking, not drawing bars.
             Task { @MainActor [weak self] in self?.ingestLevel(level, updatingMeter: false) }
         }
-        while elapsed(since: start) < Self.trailingCaptureCap {
+        while !Task.isCancelled, elapsed(since: start) < Self.trailingCaptureCap {
             try? await Task.sleep(nanoseconds: 60_000_000)
+            guard !Task.isCancelled else { return }
             if latestLevel < currentTrailingThreshold() {
                 let since = quietSince ?? DispatchTime.now()
                 quietSince = since
@@ -585,8 +606,8 @@ public final class DictationCoordinator: ObservableObject {
         Log.audio.info("carried capture \(carried * 1000, format: .fixed(precision: 0))ms past key-up — you were still talking")
     }
 
-    private func completeFinalize(result: AudioCaptureResult) {
-        guard var session else { return }
+    private func completeFinalize(sessionID: UUID, result: AudioCaptureResult) {
+        guard var session, session.id == sessionID else { return }
 
         let heldFor = now().timeIntervalSince(session.startedAt)
         guard result.framesWritten > 0 else {
@@ -825,51 +846,65 @@ public final class DictationCoordinator: ObservableObject {
             coachingHint = hint
             return
         }
+        finalizeTask?.cancel()
+        finalizeTask = nil
         inFlightTask?.cancel() // stop the network work too (audit L8)
         inFlightTask = nil
         micLevel = 0
         stopCapTimers()
         coachingHint = hint // feedback is immediate; the bookkeeping can wait
 
+        // Detach the cancelled session immediately so a rapid next dictation
+        // starts with a clean slate and async teardown can never corrupt it.
+        let cancelledSession = session
+        session = nil
+
+        let engineToStop = capture ?? finalizingCapture
+        capture = nil
+        finalizingCapture = nil
+
         // Teardown is async (it drains the HAL tail), so the keep-or-discard
         // decision — which needs the real recorded duration — completes after it.
         // The pill is already showing cancelled, so nothing visible waits.
-        if let engine = capture {
-            capture = nil
+        if let engineToStop {
             Task { @MainActor [weak self] in
-                let result = await engine.stop()
-                self?.completeCancel(result: result)
+                let result = await engineToStop.stop()
+                self?.completeCancel(cancelledSession: cancelledSession, result: result)
             }
             return
         }
-        completeCancel(result: nil)
+        completeCancel(cancelledSession: cancelledSession, result: nil)
     }
 
-    private func completeCancel(result: AudioCaptureResult?) {
+    private func completeCancel(cancelledSession: Session?, result: AudioCaptureResult?) {
+        guard var cancelledSession else { return }
         // Post-finalize cancels have no live capture — fall back to the duration
         // finalizeSession already persisted, or Esc-during-transcription reads 0
         // and destroys a recording of ANY length (production pass 2, P0).
-        let duration = result?.durationSeconds ?? session?.meta.audioDurationSeconds ?? 0
-        let hasTranscript = session?.meta.rawTranscript != nil
+        let duration = result?.durationSeconds ?? cancelledSession.meta.audioDurationSeconds ?? 0
+        let hasTranscript = cancelledSession.meta.rawTranscript != nil
         if hasTranscript || duration >= Self.cancelKeepThreshold {
             // Long cancels stay recoverable — History shows them with Retry.
-            updateMeta {
-                $0.status = .cancelled
-                $0.audioDurationSeconds = $0.audioDurationSeconds ?? duration
-            }
+            cancelledSession.meta.status = .cancelled
+            cancelledSession.meta.audioDurationSeconds = cancelledSession.meta.audioDurationSeconds ?? duration
+            cancelledSession.meta.write(to: cancelledSession.folder)
+            onSessionUpdate?(cancelledSession.meta, cancelledSession.folder)
         } else {
             // Blips and short deliberate cancels leave no trace: the pill already
             // gave feedback in the moment; hidden audio is pure liability.
-            discardSessionArtifacts()
+            discardSessionArtifacts(for: cancelledSession)
         }
-        session = nil
     }
 
     /// Removes the session folder and asks the app to drop its History row.
     private func discardSessionArtifacts() {
         guard let session else { return }
-        try? FileManager.default.removeItem(at: session.folder)
-        onSessionDiscard?(session.id)
+        discardSessionArtifacts(for: session)
+    }
+
+    private func discardSessionArtifacts(for target: Session) {
+        try? FileManager.default.removeItem(at: target.folder)
+        onSessionDiscard?(target.id)
     }
 
     // MARK: - Machine plumbing

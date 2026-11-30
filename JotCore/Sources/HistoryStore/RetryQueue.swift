@@ -129,14 +129,20 @@ public final class RetryQueue {
         if meta.rawTranscript != nil {
             meta.status = .recovered
             meta.errorCode = nil
+            meta.errorMessage = nil
             meta.write(to: folder)
             store.upsert(meta: meta, folder: folder)
+            if SettingsStore().audioRetentionDays < 0 {
+                try? FileManager.default.removeItem(at: FileLayout.audioCAF(in: folder))
+                try? FileManager.default.removeItem(at: FileLayout.audioFLAC(in: folder))
+            }
             return .recovered
         }
         let cafURL = FileLayout.audioCAF(in: folder)
         guard FileManager.default.fileExists(atPath: cafURL.path) else {
             meta.status = .failed
             meta.errorCode = "audio_purged"
+            meta.errorMessage = nil
             meta.write(to: folder)
             store.upsert(meta: meta, folder: folder)
             return .failed
@@ -144,7 +150,8 @@ public final class RetryQueue {
         do {
             let context = DictationContext(
                 targetAppBundleID: meta.targetAppBundleID,
-                targetAppName: meta.targetAppName
+                targetAppName: meta.targetAppName,
+                allowLiveClipboard: false
             )
             let result = try await transcription.transcribe(
                 audioURL: cafURL,
@@ -159,8 +166,14 @@ public final class RetryQueue {
             // .recovered, NOT .awaitingChip: the text was never put on the
             // clipboard, so no chip may promise "Ready to paste".
             meta.status = .recovered
+            meta.errorCode = nil
+            meta.errorMessage = nil
             meta.write(to: folder)
             store.upsert(meta: meta, folder: folder)
+            if SettingsStore().audioRetentionDays < 0 {
+                try? FileManager.default.removeItem(at: FileLayout.audioCAF(in: folder))
+                try? FileManager.default.removeItem(at: FileLayout.audioFLAC(in: folder))
+            }
             return .recovered
         } catch let error as TranscriptionError {
             switch error {
@@ -189,6 +202,7 @@ public final class RetryQueue {
             default:
                 meta.status = .failed
                 meta.errorCode = "retry_\(String(describing: error))"
+                meta.errorMessage = nil
                 meta.write(to: folder)
                 store.upsert(meta: meta, folder: folder)
                 return .failed
@@ -199,6 +213,7 @@ public final class RetryQueue {
             Log.history.error("RetryQueue: unexpected error \(error)")
             meta.status = .failed
             meta.errorCode = "retry_unexpected"
+            meta.errorMessage = nil
             meta.write(to: folder)
             store.upsert(meta: meta, folder: folder)
             return .failed

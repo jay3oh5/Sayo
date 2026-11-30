@@ -419,6 +419,7 @@ struct DictationPane: View {
     @State private var noiseHandling = SettingsStore().experimentalNoiseHandling
     @State private var liveTranscription = SettingsStore().liveTranscription
     @State private var legacyEndpoint = SettingsStore().usesLegacyTranscribeEndpoint
+    @State private var hasCustomEndpoint = SettingsStore().hasCustomEndpointOverride
 
     @State private var connectedDevices: [AudioInputDevices.Device] = []
     @State private var micPriorityEntries: [MicPriorityEntry] = []
@@ -502,6 +503,8 @@ struct DictationPane: View {
                         Text("Ducked volume")
                             .font(JotUI.TypeScale.body())
                         Slider(value: $duckingLevel, in: 0.0...0.8, step: 0.05)
+                            .accessibilityLabel("Ducked volume")
+                            .accessibilityValue(duckingLevel <= 0.01 ? "Muted" : "\(Int((duckingLevel * 100).rounded())) percent")
                             .onChange(of: duckingLevel) { _, level in
                                 settings.setAudioDuckingLevel(Float(level))
                             }
@@ -544,16 +547,17 @@ struct DictationPane: View {
                         // footer still tells the truth about how it has gone.
                         if enabled { LiveStats().clearStreak() }
                     }
-                    // The legacy transport is a different endpoint entirely, so
-                    // live cannot run alongside it. Disabling the control says so;
-                    // leaving it tappable but inert is the exact silent no-op this
-                    // app keeps writing comments about.
-                    .disabled(legacyEndpoint)
+                    // The legacy transport and custom API endpoints cannot run
+                    // against Google's default Live WebSocket host. Disabling the
+                    // control says so instead of leaving it tappable but inert.
+                    .disabled(legacyEndpoint || hasCustomEndpoint)
             } header: {
                 Text("Experimental")
             } footer: {
                 if legacyEndpoint {
                     Text("Live transcription is unavailable while the legacy transcription endpoint is on in Advanced.")
+                } else if hasCustomEndpoint {
+                    Text("Live transcription is unavailable while a custom API endpoint is set in Advanced.")
                 } else {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Tone runs a second model over the transcript so email reads like email and chat like chat — it adds about half a second and sends the transcript text once more. Loud rooms judges your voice against the actual room noise instead of a fixed level. Live streams your voice as you speak instead of uploading at the end — if the connection stumbles it quietly falls back to the normal upload, so nothing is ever lost. All off by default.")
@@ -572,6 +576,7 @@ struct DictationPane: View {
             refreshAudioDevices(mergeNew: true)
             restoreMic = settings.restoreMicAfterDictation
             legacyEndpoint = settings.usesLegacyTranscribeEndpoint
+            hasCustomEndpoint = settings.hasCustomEndpointOverride
             pillPlacement = settings.pillPlacement
             duckAudio = settings.duckAudioWhileDictating
             duckingLevel = Double(settings.audioDuckingLevel)
@@ -610,6 +615,9 @@ struct DictationPane: View {
             }
             if changedKey == "legacyTranscribeEndpoint" {
                 legacyEndpoint = settings.usesLegacyTranscribeEndpoint
+            }
+            if changedKey == "endpointOverride" {
+                hasCustomEndpoint = settings.hasCustomEndpointOverride
             }
             // Auto-degrade flips this one off after three gate trips, so a stale
             // ON toggle would make the user's next tap a silent no-op.
@@ -669,7 +677,7 @@ struct PrivacyPane: View {
 
             Section {
                 LabeledContent("Audio") { Text("Sent to the Gemini API with your key") }
-                LabeledContent("Transcript text") { Text("Only if tone matching is on — otherwise it never leaves") }
+                LabeledContent("Transcript text") { Text("Only if tone matching or a writing mode is active — otherwise it never leaves") }
                 LabeledContent("Dictionary terms") { Text("Sent with the audio, so names are spelled right as you speak") }
                 LabeledContent("Everything else") { Text("Never leaves this Mac") }
             } header: {
@@ -832,14 +840,14 @@ struct AdvancedPane: View {
             }
 
             Section {
-                Toggle("Allow URL scheme to start recording", isOn: $allowURLAutomation)
+                Toggle("Allow URL scheme automation", isOn: $allowURLAutomation)
                     .onChange(of: allowURLAutomation) { _, enabled in
                         settings.setAllowURLAutomation(enabled)
                     }
             } header: {
                 Text("Automation")
             } footer: {
-                Text("Lets tools like Raycast or Shortcuts start hands-free dictation via sayo://start-hands-free. Off by default so websites or links cannot activate your microphone unexpectedly.")
+                Text("Lets tools like Raycast or Shortcuts control dictation and switch writing modes via sayo://start-hands-free, sayo://stop, and sayo://mode/<name>. Off by default so websites or links cannot activate your microphone or change modes unexpectedly.")
             }
         }
         .onAppear {
@@ -849,6 +857,9 @@ struct AdvancedPane: View {
             }
             allowURLAutomation = settings.allowURLAutomation
             legacyEndpoint = settings.usesLegacyTranscribeEndpoint
+            endpoint = settings.endpointOverride ?? ""
+            transcribeModel = settings.transcribeModelOverride ?? ""
+            cleanupModel = settings.cleanupModelOverride ?? ""
         }
         // Key saved elsewhere (onboarding, dev-file migration) while this pane is
         // open: refresh the badge — but never clobber in-flight feedback.
@@ -863,6 +874,15 @@ struct AdvancedPane: View {
                 allowURLAutomation = settings.allowURLAutomation
             } else if changedKey == "legacyTranscribeEndpoint" {
                 legacyEndpoint = settings.usesLegacyTranscribeEndpoint
+            } else if changedKey == "endpointOverride" {
+                let latest = settings.endpointOverride ?? ""
+                if endpoint != latest { endpoint = latest }
+            } else if changedKey == "transcribeModelOverride" {
+                let latest = settings.transcribeModelOverride ?? ""
+                if transcribeModel != latest { transcribeModel = latest }
+            } else if changedKey == "cleanupModelOverride" {
+                let latest = settings.cleanupModelOverride ?? ""
+                if cleanupModel != latest { cleanupModel = latest }
             }
         }
     }

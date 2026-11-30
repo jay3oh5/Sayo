@@ -62,6 +62,7 @@ public final class LiveTranscriber: LiveTranscribing, @unchecked Sendable {
     private let session: LiveTranscriptionSession
     private let replacementRules: @Sendable () -> [ReplacementEngine.Rule]
     private let snippetContextProvider: @Sendable () -> SnippetTemplateEngine.Context?
+    private let postProcess: (@Sendable (String) async -> TranscriptionResult)?
     private let modelID: String
     private let stats: LiveStats
 
@@ -69,11 +70,13 @@ public final class LiveTranscriber: LiveTranscribing, @unchecked Sendable {
                 modelID: String,
                 replacementRules: @escaping @Sendable () -> [ReplacementEngine.Rule],
                 snippetContextProvider: @escaping @Sendable () -> SnippetTemplateEngine.Context? = { SnippetTemplateEngine.Context.live() },
+                postProcess: (@Sendable (String) async -> TranscriptionResult)? = nil,
                 stats: LiveStats = LiveStats()) {
         self.session = session
         self.modelID = modelID
         self.replacementRules = replacementRules
         self.snippetContextProvider = snippetContextProvider
+        self.postProcess = postProcess
         self.stats = stats
     }
 
@@ -118,11 +121,15 @@ public final class LiveTranscriber: LiveTranscribing, @unchecked Sendable {
             return nil
         }
 
-        // Dictionary corrections run once over the whole transcript, never per
-        // chunk: rules are sorted longest-wrong-form-first with word-boundary
-        // lookarounds, so a multi-word rule split across a chunk boundary would
-        // never fire and the trailing lookahead would misfire at a chunk edge.
+        // Dictionary corrections (and any active Writing Mode cleanup pass) run
+        // once over the whole transcript, never per chunk: rules are sorted
+        // longest-wrong-form-first with word-boundary lookarounds, so a multi-word
+        // rule split across a chunk boundary would never fire and the trailing
+        // lookahead would misfire at a chunk edge.
         stats.recordSuccess()
+        if let postProcess {
+            return await postProcess(text)
+        }
         let corrected = ReplacementEngine.apply(
             replacementRules(),
             to: text,

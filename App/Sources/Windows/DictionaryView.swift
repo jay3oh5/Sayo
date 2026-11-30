@@ -220,6 +220,7 @@ struct DictionaryView: View {
     private var entryList: some View {
         List(filtered) { item in
             let entry = item.entry
+            let displayName = entry.isSnippet == true ? (entry.misspelling ?? entry.term) : entry.term
             HStack(spacing: JotUI.Spacing.s) {
                 Button {
                     store.toggleStar(id: entry.id)
@@ -230,7 +231,7 @@ struct DictionaryView: View {
                 }
                 .buttonStyle(.plain)
                 .help(entry.starred ? (entry.isSnippet == true ? "Unstar snippet" : "Unstar word") : (entry.isSnippet == true ? "Star snippet" : "Star word"))
-                .accessibilityLabel(entry.starred ? (entry.isSnippet == true ? "Unstar snippet" : "Unstar word") : (entry.isSnippet == true ? "Star snippet" : "Star word"))
+                .accessibilityLabel(entry.starred ? "Unstar \(displayName)" : "Star \(displayName)")
 
                 VStack(alignment: .leading, spacing: 2) {
                     if entry.isSnippet == true {
@@ -266,7 +267,7 @@ struct DictionaryView: View {
                 }
                 .buttonStyle(.plain)
                 .help(entry.isSnippet == true ? "Edit snippet" : "Edit word")
-                .accessibilityLabel(entry.isSnippet == true ? "Edit snippet" : "Edit word")
+                .accessibilityLabel("Edit \(displayName)")
 
                 Button {
                     store.remove(id: entry.id)
@@ -278,7 +279,7 @@ struct DictionaryView: View {
                 }
                 .buttonStyle(.plain)
                 .help(entry.isSnippet == true ? "Remove snippet" : "Remove word")
-                .accessibilityLabel(entry.isSnippet == true ? "Remove snippet" : "Remove word")
+                .accessibilityLabel("Remove \(displayName)")
             }
             .padding(.vertical, 2)
             .contextMenu {
@@ -318,9 +319,17 @@ struct DictionaryView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private var footerSummary: String {
+        let hasSnippets = entries.contains { $0.isSnippet == true }
+        if hasSnippets {
+            return "\(entries.count) \(entries.count == 1 ? "entry" : "entries")"
+        }
+        return "\(entries.count) \(entries.count == 1 ? "word" : "words")"
+    }
+
     private var footer: some View {
         HStack {
-            Text(feedback ?? "\(entries.count) \(entries.count == 1 ? "word" : "words")")
+            Text(feedback ?? footerSummary)
                 .font(JotUI.TypeScale.labelSmall(grad: grad))
                 .foregroundStyle(feedback == nil ? JotUI.Colors.onSurfaceVariant : JotUI.Colors.primary)
             Spacer()
@@ -376,7 +385,7 @@ struct DictionaryView: View {
         let count = store.importCSV(csv)
         Log.ui.info("Dictionary: imported \(count) entries")
         reload()
-        showFeedback(count == 0 ? "Nothing new to import" : "Imported \(count) \(count == 1 ? "word" : "words")")
+        showFeedback(count == 0 ? "Nothing new to import" : "Imported \(count) \(count == 1 ? "entry" : "entries")")
     }
 
     private func exportCSV() {
@@ -385,7 +394,7 @@ struct DictionaryView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             try store.exportCSV().write(to: url, atomically: true, encoding: .utf8)
-            showFeedback("Exported \(entries.count) \(entries.count == 1 ? "word" : "words")")
+            showFeedback("Exported \(entries.count) \(entries.count == 1 ? "entry" : "entries")")
         } catch {
             Log.ui.error("Dictionary export failed: \(error)")
             showFeedback("Export failed — couldn't write the file")
@@ -468,6 +477,7 @@ private struct DictionaryEntryEditorSheet: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .help("Insert \(variable.label)")
+                            .accessibilityLabel("Insert \(variable.label) placeholder")
                         }
                     }
                 }
@@ -499,26 +509,34 @@ private struct DictionaryEntryEditorSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("Save") {
-                    let cleanMisspelling = misspelling.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let saved = onSave(
-                        term,
-                        cleanMisspelling.isEmpty ? nil : cleanMisspelling,
-                        isSnippet
-                    )
-                    if saved {
-                        dismiss()
-                    } else {
-                        errorMessage = isSnippet
-                            ? "That trigger phrase is already in use or empty."
-                            : "That word already exists or exceeds 60 characters."
-                    }
+                if isSnippet {
+                    Button("Save", action: commit)
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .disabled(!canSave)
+                } else {
+                    Button("Save", action: commit)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!canSave)
                 }
-                .keyboardShortcut(.defaultAction)
-                .disabled(!canSave)
             }
         }
         .padding(JotUI.Spacing.l)
         .frame(width: 480)
+    }
+
+    private func commit() {
+        let cleanMisspelling = misspelling.trimmingCharacters(in: .whitespacesAndNewlines)
+        let saved = onSave(
+            term,
+            cleanMisspelling.isEmpty ? nil : cleanMisspelling,
+            isSnippet
+        )
+        if saved {
+            dismiss()
+        } else {
+            errorMessage = isSnippet
+                ? "That trigger phrase is already in use or empty."
+                : "That word already exists or exceeds 60 characters."
+        }
     }
 }

@@ -137,6 +137,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "dictionary": self?.dictationController?.openDictionary()
             case "modes": self?.dictationController?.openModes()
             case "mode":
+                guard SettingsStore().allowURLAutomation else {
+                    Log.session.warning("blocked sayo://mode because URL automation is disabled in Settings")
+                    self?.dictationController?.showURLAutomationBlockedNotice()
+                    return
+                }
                 if let section {
                     self?.dictationController?.selectWritingMode(identifier: section)
                 }
@@ -156,7 +161,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return
                 }
                 self?.dictationController?.startHandsFree()
-            case "stop": self?.dictationController?.coordinator.handle(.finalize)
+            case "stop":
+                guard SettingsStore().allowURLAutomation else {
+                    Log.session.warning("blocked sayo://stop because URL automation is disabled in Settings")
+                    self?.dictationController?.showURLAutomationBlockedNotice()
+                    return
+                }
+                self?.dictationController?.coordinator.handle(.finalize)
             #if DEBUG
             // jot://set/<key>/<true|false> — flips a boolean setting through
             // the REAL SettingsStore setter (and its change notification), so the

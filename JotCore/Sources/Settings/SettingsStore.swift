@@ -157,10 +157,10 @@ public struct SettingsStore: Sendable {
         if let url = Self.usableEndpointURL(Self.defaults.string(forKey: "endpointOverride")) {
             config.endpoint = url
         }
-        if let model = Self.defaults.string(forKey: "transcribeModelOverride"), !model.isEmpty {
+        if let model = GeminiClient.sanitizedModelName(Self.defaults.string(forKey: "transcribeModelOverride")) {
             config.transcribeModel = model
         }
-        if let model = Self.defaults.string(forKey: "cleanupModelOverride"), !model.isEmpty {
+        if let model = GeminiClient.sanitizedModelName(Self.defaults.string(forKey: "cleanupModelOverride")) {
             config.cleanupModel = model
         }
         return config
@@ -643,11 +643,12 @@ public struct SettingsStore: Sendable {
         Self.set(enabled, forKey: "liveTranscription")
     }
 
-    /// Live needs the interactions-era transport; the legacy escape hatch is a
-    /// different endpoint entirely. Rather than let the two contradict each other
-    /// silently, the hatch wins and live stands down.
+    /// Live needs the default Google WebSocket host and the interactions-era
+    /// transport. If the legacy endpoint hatch or a custom API endpoint override
+    /// is configured, live stands down so traffic never silently bypasses the
+    /// configured endpoint.
     public var liveTranscriptionActive: Bool {
-        liveTranscription && !usesLegacyTranscribeEndpoint
+        liveTranscription && !usesLegacyTranscribeEndpoint && !hasCustomEndpointOverride
     }
 
     // Raw override values for the Settings UI — panes must not duplicate the

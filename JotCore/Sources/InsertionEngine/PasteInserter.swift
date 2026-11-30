@@ -37,6 +37,21 @@ public final class PasteInserter {
     public init() {}
 
     private var restoreTask: Task<Void, Never>?
+    /// Original user pasteboard captured before an active transient paste; reused
+    /// if a second rapid-fire paste fires before the 1s restore timer completes.
+    private var pendingSnapshot: [[NSPasteboard.PasteboardType: Data]]?
+
+    /// Pure helper for overlapping paste snapshot selection (tested directly).
+    static func selectSnapshot(
+        pasteboardHasOurMarker: Bool,
+        pendingSnapshot: [[NSPasteboard.PasteboardType: Data]]?,
+        freshSnapshot: () -> [[NSPasteboard.PasteboardType: Data]]
+    ) -> [[NSPasteboard.PasteboardType: Data]] {
+        if pasteboardHasOurMarker, let saved = pendingSnapshot {
+            return saved
+        }
+        return freshSnapshot()
+    }
 
     /// Returns true if the ⌘V events were POSTED. There is no OS-level receipt
     /// that the frontmost app performed the paste (audit #12) — this is the
@@ -50,7 +65,13 @@ public final class PasteInserter {
     public func paste(_ text: String) async -> Bool {
         restoreTask?.cancel()
         let pasteboard = NSPasteboard.general
-        let snapshot = Self.snapshot(pasteboard)
+        let hasOurMarker = pasteboard.pasteboardItems?.first?.string(forType: Self.sessionMarker) != nil
+        let snapshot = Self.selectSnapshot(
+            pasteboardHasOurMarker: hasOurMarker,
+            pendingSnapshot: pendingSnapshot,
+            freshSnapshot: { Self.snapshot(pasteboard) }
+        )
+        pendingSnapshot = snapshot
 
         pasteboard.clearContents()
         let item = NSPasteboardItem()
@@ -67,10 +88,11 @@ public final class PasteInserter {
         // the transcript existing and the user seeing it.
         guard await Self.postCmdV() else {
             // Leave the text on the clipboard — it's the fallback content.
+            pendingSnapshot = nil
             return false
         }
 
-        restoreTask = Task { @MainActor in
+        restoreTask = Task { @MainActor [weak self] in
             // ~1s (critic reconciliation #4): slow apps read the pasteboard late;
             // a too-early restore pastes the user's OLD clipboard.
             try? await Task.sleep(nanoseconds: UInt64(Self.restoreDelay * 1_000_000_000))
@@ -80,6 +102,7 @@ public final class PasteInserter {
                pasteboard.pasteboardItems?.first?.string(forType: Self.sessionMarker) != nil {
                 Self.restore(snapshot, to: pasteboard)
             }
+            self?.pendingSnapshot = nil
         }
         return true
     }
@@ -88,6 +111,8 @@ public final class PasteInserter {
     /// focus-changed path ("Copied — press ⌘V"). Marked transient so clipboard
     /// managers don't archive transcripts (audit L22).
     public func copyOnly(_ text: String) {
+        restoreTask?.cancel()
+        pendingSnapshot = nil
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         let item = NSPasteboardItem()

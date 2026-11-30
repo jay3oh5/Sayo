@@ -30,6 +30,10 @@ public enum TimeoutPolicy {
     public static let interChunkStall: TimeInterval = 10
     /// When the HUD flips to the "Still working…" slow state.
     public static let slowStateUI: TimeInterval = 3
+    /// Cleanup pass budget for lightweight tone matching (median ~0.3s; raw fallback keeps dictation fast).
+    public static let cleanupStandard: TimeInterval = 1.5
+    /// Cleanup pass budget for transformative writing modes (e.g. Bullet Points, summaries, custom prompts).
+    public static let cleanupTransformative: TimeInterval = 6.0
 
     /// Overall per-request deadline. Scales gently with audio length:
     /// 5s clip → 31s; 10min clip → 2.5min. Never the unbounded 2×duration formula.

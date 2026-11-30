@@ -17,6 +17,35 @@ import CoreGraphics
 import SwiftUI
 import JotCore
 
+extension Notification.Name {
+    static let jotShortcutRecordingChanged = Notification.Name("com.jay3oh5.sayo.shortcut-recording-changed")
+}
+
+/// Ensures only one `ShortcutRecorderRow` records at a time and suspends the
+/// global `EventTapEngine` while recording so existing chords can be re-recorded.
+@MainActor
+private final class ShortcutRecorderCoordinator {
+    static let shared = ShortcutRecorderCoordinator()
+    private var activeID: UUID?
+    private var stopActive: (() -> Void)?
+
+    func begin(id: UUID, stop: @escaping () -> Void) {
+        if let activeID, activeID != id {
+            stopActive?()
+        }
+        activeID = id
+        stopActive = stop
+        NotificationCenter.default.post(name: .jotShortcutRecordingChanged, object: true)
+    }
+
+    func end(id: UUID) {
+        guard activeID == id else { return }
+        activeID = nil
+        stopActive = nil
+        NotificationCenter.default.post(name: .jotShortcutRecordingChanged, object: false)
+    }
+}
+
 /// Native macOS shortcut recorder row with live key capture, duplicate prevention,
 /// and reserved/system-conflict warnings (e.g., ⌘Space, ⌥Space, ⌘⇥).
 struct ShortcutRecorderRow: View {
@@ -26,6 +55,7 @@ struct ShortcutRecorderRow: View {
     let otherShortcuts: () -> [(label: String, shortcut: GlobalShortcut)]
     let onCommit: (GlobalShortcut?) -> Void
 
+    @State private var recorderID = UUID()
     @State private var isRecording = false
     @State private var monitor: Any?
     @State private var feedback: ShortcutConflictWarning?
@@ -66,7 +96,13 @@ struct ShortcutRecorderRow: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(isRecording ? "Listening for \(title) shortcut" : "Record \(title) shortcut")
+                .accessibilityLabel(isRecording ? "Listening for \(title) shortcut" : "\(title) shortcut")
+                .accessibilityValue(isRecording ? "Listening" : (shortcut?.displayName ?? placeholder))
+                .accessibilityHint(
+                    isRecording
+                        ? "Press a key combination with Command, Option, or Control, Backspace to clear, or Escape to cancel"
+                        : "Activate to record a keyboard shortcut"
+                )
 
                 if shortcut != nil && !isRecording {
                     Button {
@@ -96,6 +132,11 @@ struct ShortcutRecorderRow: View {
         .onDisappear {
             stopRecording()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            if isRecording {
+                stopRecording()
+            }
+        }
     }
 
     private var buttonLabel: String {
@@ -107,6 +148,9 @@ struct ShortcutRecorderRow: View {
         stopRecording()
         feedback = nil
         isRecording = true
+        ShortcutRecorderCoordinator.shared.begin(id: recorderID) {
+            stopRecording()
+        }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             let keyCode = Int64(event.keyCode)
             // Esc cancels recording without modifying the current binding.
@@ -146,6 +190,7 @@ struct ShortcutRecorderRow: View {
             self.monitor = nil
         }
         isRecording = false
+        ShortcutRecorderCoordinator.shared.end(id: recorderID)
     }
 
     private static func cgFlags(from flags: NSEvent.ModifierFlags) -> CGEventFlags {

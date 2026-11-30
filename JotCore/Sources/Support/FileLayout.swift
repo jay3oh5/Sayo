@@ -34,12 +34,19 @@ public enum FileLayout {
     /// Creates (if needed) and returns a fresh session folder. Name is
     /// timestamp-prefixed for human sortability in Finder.
     public static func makeSessionFolder(id: UUID, now: Date = Date()) throws -> URL {
+        let fm = FileManager.default
+        let privateAttributes: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+        try fm.createDirectory(at: appSupportRoot, withIntermediateDirectories: true, attributes: privateAttributes)
+        try fm.createDirectory(at: recordingsRoot, withIntermediateDirectories: true, attributes: privateAttributes)
+        try? fm.setAttributes(privateAttributes, ofItemAtPath: appSupportRoot.path)
+        try? fm.setAttributes(privateAttributes, ofItemAtPath: recordingsRoot.path)
+
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         formatter.locale = Locale(identifier: "en_US_POSIX")
         let name = "\(formatter.string(from: now))-\(id.uuidString.prefix(8))"
         let url = recordingsRoot.appendingPathComponent(name, isDirectory: true)
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        try fm.createDirectory(at: url, withIntermediateDirectories: true, attributes: privateAttributes)
         return url
     }
 

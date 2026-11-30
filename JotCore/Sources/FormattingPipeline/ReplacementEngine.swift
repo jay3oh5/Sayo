@@ -77,16 +77,29 @@ public enum ReplacementEngine {
         to text: String,
         snippetContext: SnippetTemplateEngine.Context?
     ) -> String {
-        guard !rules.isEmpty else { return text }
-        var result = text
-        // Longest wrong-form first so "gemini api" wins over "gemini".
+        guard !rules.isEmpty, !text.isEmpty else { return text }
+
+        struct SpanReplacement {
+            let range: Range<String.Index>
+            let replacement: String
+        }
+
+        // Single-pass non-overlapping matching against the original transcript:
+        // longest wrong-form rules claim spans first (so "gemini api" wins over
+        // "gemini"), and later rules never rewrite text emitted by an earlier
+        // snippet expansion or {{clipboard}} substitution.
+        var accepted: [SpanReplacement] = []
+        let fullRange = NSRange(text.startIndex..., in: text)
+
         for rule in rules.sorted(by: { $0.wrong.count > $1.wrong.count }) {
             guard !rule.wrong.isEmpty, let regex = compiledRegex(for: rule.wrong) else { continue }
-            let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result)).reversed()
+            let matches = regex.matches(in: text, range: fullRange)
             for match in matches {
-                guard let range = Range(match.range, in: result) else { continue }
-                let original = String(result[range])
-
+                guard let range = Range(match.range, in: text) else { continue }
+                if accepted.contains(where: { $0.range.overlaps(range) }) {
+                    continue
+                }
+                let original = String(text[range])
                 let replacement: String
                 if rule.isSnippet {
                     if let snippetContext {
@@ -97,10 +110,23 @@ public enum ReplacementEngine {
                 } else {
                     replacement = propagateCase(from: original, to: rule.right, wrong: rule.wrong)
                 }
-                result.replaceSubrange(range, with: replacement)
+                accepted.append(SpanReplacement(range: range, replacement: replacement))
             }
         }
-        return result
+
+        guard !accepted.isEmpty else { return text }
+        accepted.sort { $0.range.lowerBound < $1.range.lowerBound }
+
+        var output = ""
+        output.reserveCapacity(text.count)
+        var cursor = text.startIndex
+        for item in accepted {
+            output.append(contentsOf: text[cursor..<item.range.lowerBound])
+            output.append(item.replacement)
+            cursor = item.range.upperBound
+        }
+        output.append(contentsOf: text[cursor...])
+        return output
     }
 
     /// "KUBERNETES"→"GRPC" stays caps; "Kubernetes"→"GRPC"… follows the rule's

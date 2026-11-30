@@ -24,6 +24,7 @@ public enum SnippetTemplateEngine {
         public var appName: String?
         public var locale: Locale
         public var timeZone: TimeZone
+        private let clipboardProvider: (@Sendable () -> String?)?
 
         public init(
             now: Date = Date(),
@@ -37,18 +38,40 @@ public enum SnippetTemplateEngine {
             self.appName = appName
             self.locale = locale
             self.timeZone = timeZone
+            self.clipboardProvider = nil
         }
 
-        /// Reads live system context (date, current pasteboard text, frontmost app name).
-        public static func live(appName: String? = nil) -> Context {
-            let clipboard = NSPasteboard.general.string(forType: .string)
-            return Context(
+        private init(
+            now: Date,
+            appName: String?,
+            locale: Locale,
+            timeZone: TimeZone,
+            clipboardProvider: (@Sendable () -> String?)?
+        ) {
+            self.now = now
+            self.clipboard = nil
+            self.appName = appName
+            self.locale = locale
+            self.timeZone = timeZone
+            self.clipboardProvider = clipboardProvider
+        }
+
+        /// Builds live system context. The pasteboard is read lazily ONLY when a
+        /// snippet actually contains `{{clipboard}}`, avoiding unnecessary clipboard
+        /// access on every dictation and during background retries.
+        public static func live(appName: String? = nil, allowClipboardRead: Bool = true) -> Context {
+            Context(
                 now: Date(),
-                clipboard: clipboard,
                 appName: appName,
                 locale: .current,
-                timeZone: .current
+                timeZone: .current,
+                clipboardProvider: allowClipboardRead ? { NSPasteboard.general.string(forType: .string) } : nil
             )
+        }
+
+        fileprivate func resolveClipboard() -> String {
+            if let clipboard { return clipboard }
+            return clipboardProvider?() ?? ""
         }
     }
 
@@ -61,43 +84,90 @@ public enum SnippetTemplateEngine {
         ("{{app}}", "Active App"),
     ]
 
+    private static let tokenRegex = try! NSRegularExpression(
+        pattern: #"\{\{(datetime|date|time|clipboard|app)\}\}"#,
+        options: [.caseInsensitive]
+    )
+
     public static func expand(_ template: String, context: Context) -> String {
         guard template.contains("{{") else { return template }
+        let matches = tokenRegex.matches(in: template, range: NSRange(template.startIndex..., in: template))
+        guard !matches.isEmpty else { return template }
 
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = context.locale
-        dateFormatter.timeZone = context.timeZone
-        dateFormatter.dateStyle = .medium
-        dateFormatter.timeStyle = .none
+        var cachedDate: String?
+        var cachedTime: String?
+        var cachedDateTime: String?
+        var cachedClipboard: String?
 
-        let timeFormatter = DateFormatter()
-        timeFormatter.locale = context.locale
-        timeFormatter.timeZone = context.timeZone
-        timeFormatter.dateStyle = .none
-        timeFormatter.timeStyle = .short
-
-        let dateTimeFormatter = DateFormatter()
-        dateTimeFormatter.locale = context.locale
-        dateTimeFormatter.timeZone = context.timeZone
-        dateTimeFormatter.dateStyle = .medium
-        dateTimeFormatter.timeStyle = .short
-
-        let replacements: [(String, String)] = [
-            ("{{datetime}}", dateTimeFormatter.string(from: context.now)),
-            ("{{date}}", dateFormatter.string(from: context.now)),
-            ("{{time}}", timeFormatter.string(from: context.now)),
-            ("{{clipboard}}", context.clipboard ?? ""),
-            ("{{app}}", context.appName ?? ""),
-        ]
-
-        var result = template
-        for (token, value) in replacements {
-            result = result.replacingOccurrences(
-                of: token,
-                with: value,
-                options: [.caseInsensitive]
-            )
+        func formattedDate() -> String {
+            if let cachedDate { return cachedDate }
+            let formatter = DateFormatter()
+            formatter.locale = context.locale
+            formatter.timeZone = context.timeZone
+            formatter.dateStyle = .medium
+            formatter.timeStyle = .none
+            let value = formatter.string(from: context.now)
+            cachedDate = value
+            return value
         }
-        return result
+
+        func formattedTime() -> String {
+            if let cachedTime { return cachedTime }
+            let formatter = DateFormatter()
+            formatter.locale = context.locale
+            formatter.timeZone = context.timeZone
+            formatter.dateStyle = .none
+            formatter.timeStyle = .short
+            let value = formatter.string(from: context.now)
+            cachedTime = value
+            return value
+        }
+
+        func formattedDateTime() -> String {
+            if let cachedDateTime { return cachedDateTime }
+            let formatter = DateFormatter()
+            formatter.locale = context.locale
+            formatter.timeZone = context.timeZone
+            formatter.dateStyle = .medium
+            formatter.timeStyle = .short
+            let value = formatter.string(from: context.now)
+            cachedDateTime = value
+            return value
+        }
+
+        func resolvedClipboard() -> String {
+            if let cachedClipboard { return cachedClipboard }
+            let value = context.resolveClipboard()
+            cachedClipboard = value
+            return value
+        }
+
+        // Single-pass assembly: prevents clipboard text containing tokens like
+        // `{{app}}` from being re-expanded into live metadata.
+        var output = ""
+        output.reserveCapacity(template.count)
+        var cursor = template.startIndex
+        for match in matches {
+            guard let fullRange = Range(match.range, in: template),
+                  let keyRange = Range(match.range(at: 1), in: template) else { continue }
+            output.append(contentsOf: template[cursor..<fullRange.lowerBound])
+            switch template[keyRange].lowercased() {
+            case "datetime":
+                output.append(formattedDateTime())
+            case "date":
+                output.append(formattedDate())
+            case "time":
+                output.append(formattedTime())
+            case "clipboard":
+                output.append(resolvedClipboard())
+            case "app":
+                output.append(context.appName ?? "")
+            default:
+                output.append(contentsOf: template[fullRange])
+            }
+            cursor = fullRange.upperBound
+        }
+        output.append(contentsOf: template[cursor...])
+        return output
     }
 }
