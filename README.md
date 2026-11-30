@@ -15,12 +15,12 @@ Smart dictation for macOS that puts polished text wherever your cursor is.
 This is an independent open-source fork and not an officially supported Google product.
 
 > [!TIP]
-> **Sayo Enhancements (v0.6.1):**
+> **Sayo Enhancements (v0.7.0):**
 > - **Bluetooth Headphone A2DP Protection:** Eliminates automatic drops into low-quality mono Hands-Free Profile (HFP/SCO) when connecting Bluetooth headphones, preserving crisp stereo playback.
 > - **CoreAudio Stability:** Eliminates background audio engine teardown crashes during device switches, headphone changes, and sleep/wake.
 > - **Voice Snippets & Text Expander:** Spoken trigger phrases automatically expand into templates or long text via Settings → Dictionary.
 > - **History Markdown Export & Audio Scrubbing:** Export transcripts to Markdown with one click and scrub audio with 1x-2x playback speeds in History.
-> - **Direct Download:** Download pre-built releases directly from [GitHub Releases](https://github.com/jay3oh5/jot-gemini-transcribe-macOS/releases).
+> - **Direct Download:** Download pre-built releases directly from [GitHub Releases](https://github.com/jay3oh5/Sayo/releases).
 
 ---
 

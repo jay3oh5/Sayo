@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-11-29
+
+### Added
+- **Audio Scrub Slider & Resizable Settings:**
+  - Added interactive audio scrub slider in History playback controls and made the Settings window resizable.
+  - Added empty states for Dictionary and History search results, plus a quick clear button in History.
+- **Public Release Hygiene & Security Policy:**
+  - Added [SECURITY.md](SECURITY.md) detailing zero-telemetry architecture, Keychain credential handling, macOS system hooks, and independent audit instructions.
+  - Updated `.gitignore` to exclude internal agent and scratch directories.
+
+### Fixed & Improved
+- **Performance & Reliability:**
+  - Bypassed unnecessary WindowServer IPC calls on single-display setups.
+  - Optimized number-word normalization in `ValidationGate`.
+  - Classified `activityEnd` failures accurately as `noFinal` in `LiveStats`.
+  - Added unit tests for `RetentionPolicy` audio purging and encapsulated `UserDefaults` keys in `SettingsStore`.
+- **Security & Validation:**
+  - Added URL scheme and hostname length validation checks.
+
 ## [0.6.1] - 2026-11-07
 
 ### Fixed

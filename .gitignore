@@ -18,3 +18,10 @@ Sayo.xcodeproj/
 Package.resolved
 build/
 xcuserdata/
+
+# Internal agent & scratch files
+AGENTS.md
+CLAUDE.md
+.agents/
+.brain/
+scratch/
