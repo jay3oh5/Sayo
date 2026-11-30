@@ -15,11 +15,12 @@ Smart dictation for macOS that puts polished text wherever your cursor is.
 This is an independent open-source fork and not an officially supported Google product.
 
 > [!TIP]
-> **Sayo Enhancements (v0.7.0):**
+> **Sayo Enhancements (v0.7.1):**
+> - **Audio Scrubbing & Resizable Settings:** Scrub playback in History with 1x–2x speeds, clear search with one click, and resize the Settings window.
 > - **Bluetooth Headphone A2DP Protection:** Eliminates automatic drops into low-quality mono Hands-Free Profile (HFP/SCO) when connecting Bluetooth headphones, preserving crisp stereo playback.
 > - **CoreAudio Stability:** Eliminates background audio engine teardown crashes during device switches, headphone changes, and sleep/wake.
 > - **Voice Snippets & Text Expander:** Spoken trigger phrases automatically expand into templates or long text via Settings → Dictionary.
-> - **History Markdown Export & Audio Scrubbing:** Export transcripts to Markdown with one click and scrub audio with 1x-2x playback speeds in History.
+> - **Security & Verification:** See [SECURITY.md](SECURITY.md) for zero-telemetry guarantees and independent audit instructions.
 > - **Direct Download:** Download pre-built releases directly from [GitHub Releases](https://github.com/jay3oh5/Sayo/releases).
 
 ---
