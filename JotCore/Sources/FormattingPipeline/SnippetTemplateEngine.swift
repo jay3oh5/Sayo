@@ -60,12 +60,18 @@ public enum SnippetTemplateEngine {
         /// snippet actually contains `{{clipboard}}`, avoiding unnecessary clipboard
         /// access on every dictation and during background retries.
         public static func live(appName: String? = nil, allowClipboardRead: Bool = true) -> Context {
-            Context(
+            let provider: (@Sendable () -> String?)?
+            if allowClipboardRead {
+                provider = { NSPasteboard.general.string(forType: NSPasteboard.PasteboardType.string) }
+            } else {
+                provider = nil
+            }
+            return Context(
                 now: Date(),
                 appName: appName,
                 locale: .current,
                 timeZone: .current,
-                clipboardProvider: allowClipboardRead ? { NSPasteboard.general.string(forType: .string) } : nil
+                clipboardProvider: provider
             )
         }
 
