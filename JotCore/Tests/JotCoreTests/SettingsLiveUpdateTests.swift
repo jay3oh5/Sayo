@@ -24,8 +24,8 @@ final class SettingsLiveUpdateTests: XCTestCase {
     override func tearDown() {
         for key in ["showIdleIndicator", "soundsEnabled", "doubleTapLock", "gateTrips",
                     "experimentalNoiseHandling", "smartTranscription", "smartCleanupPass",
-                    "legacyTranscribeEndpoint", "preferredInputDeviceUID", "restoreMicAfterDictation",
-                    "allowURLAutomation"] {
+                    "legacyTranscribeEndpoint", "preferredInputDeviceUID", SettingsStore.micPriorityListKey,
+                    "restoreMicAfterDictation", "allowURLAutomation"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
     }
@@ -55,6 +55,7 @@ final class SettingsLiveUpdateTests: XCTestCase {
         expectChange(forKey: "audioRetentionDays") { settings.setAudioRetentionDays(7) }
         expectChange(forKey: "experimentalNoiseHandling") { settings.setExperimentalNoiseHandling(true) }
         expectChange(forKey: "preferredInputDeviceUID") { settings.setPreferredInputDeviceUID("test-device-uid") }
+        expectChange(forKey: SettingsStore.micPriorityListKey) { settings.setMicPriorityList([.systemDefault]) }
         expectChange(forKey: "restoreMicAfterDictation") { settings.setRestoreMicAfterDictation(false) }
         expectChange(forKey: "allowURLAutomation") { settings.setAllowURLAutomation(true) }
     }

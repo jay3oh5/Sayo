@@ -342,49 +342,62 @@ struct DictationPane: View {
     @State private var noiseHandling = SettingsStore().experimentalNoiseHandling
     @State private var liveTranscription = SettingsStore().liveTranscription
     @State private var legacyEndpoint = SettingsStore().usesLegacyTranscribeEndpoint
-    
-    @State private var inputs: [AudioInputDevices.Device] = []
-    @State private var preferredInputUID: String? = SettingsStore().preferredInputDeviceUID
+
+    @State private var connectedDevices: [AudioInputDevices.Device] = []
+    @State private var micPriorityEntries: [MicPriorityEntry] = []
     @State private var restoreMic: Bool = SettingsStore().restoreMicAfterDictation
     @State private var currentSystemMicName: String? = AudioInputDevices.currentDefaultName()
+    @StateObject private var micTest = MicTestController()
+
+    private var connectedUIDs: Set<String> {
+        Set(connectedDevices.map(\.uid))
+    }
+
+    private var resolvedMicrophone: ResolvedMicrophone {
+        SettingsStore.resolveMicrophone(
+            priorityList: micPriorityEntries,
+            connectedDevices: connectedDevices
+        )
+    }
+
+    private var activeMicDisplayName: String {
+        switch resolvedMicrophone {
+        case .device(let entry):
+            return entry.displayTitle
+        case .systemDefault:
+            return currentSystemMicName ?? "System default"
+        }
+    }
 
     var body: some View {
         Form {
             Section {
-                Picker("Microphone", selection: Binding(
-                    get: { preferredInputUID ?? "system" },
-                    set: { newValue in
-                        let uid = (newValue == "system") ? nil : newValue
-                        preferredInputUID = uid
-                        settings.setPreferredInputDeviceUID(uid)
-                        if let uid {
-                            AudioInputDevices.setDefault(uid: uid)
-                        }
+                MicrophonePriorityCard(
+                    entries: $micPriorityEntries,
+                    connectedUIDs: connectedUIDs,
+                    activeEntryID: resolvedMicrophone.activeEntryID,
+                    onRefresh: { refreshAudioDevices(mergeNew: true) },
+                    onPersistOrder: { updated in
+                        settings.setMicPriorityList(updated)
+                        micPriorityEntries = settings.micPriorityList(connectedDevices: connectedDevices)
                     }
-                )) {
-                    let sysTitle = currentSystemMicName.map { "System Default (\($0))" } ?? "System Default"
-                    Text(sysTitle).tag("system")
-                    if !inputs.isEmpty {
-                        Divider()
-                        ForEach(inputs) { device in
-                            Text(device.name).tag(device.uid)
-                        }
-                    }
-                }
-                if preferredInputUID != nil {
+                )
+
+                TestMicrophoneCard(
+                    controller: micTest,
+                    activeMicName: activeMicDisplayName
+                )
+
+                if resolvedMicrophone != .systemDefault {
                     Toggle("Restore previous microphone after dictating", isOn: $restoreMic)
                         .onChange(of: restoreMic) { _, restore in
                             settings.setRestoreMicAfterDictation(restore)
                         }
                 }
-            } footer: {
-                if preferredInputUID == nil {
-                    Text("Sayo records using whichever microphone your Mac is currently set to.")
-                } else {
-                    Text("Sayo will always switch to this microphone when dictating.")
-                }
+            } header: {
+                Text("Input")
             }
-            
+
             Section {
                 Toggle("Sounds", isOn: $sounds)
                     .onChange(of: sounds) { _, enabled in settings.setSoundsEnabled(enabled) }
@@ -445,42 +458,58 @@ struct DictationPane: View {
             }
         }
         .onAppear {
-            inputs = AudioInputDevices.list()
-            currentSystemMicName = AudioInputDevices.currentDefaultName()
-            preferredInputUID = settings.preferredInputDeviceUID
+            AudioInputDevices.startMonitoringDefaultChanges()
+            refreshAudioDevices(mergeNew: true)
             restoreMic = settings.restoreMicAfterDictation
             legacyEndpoint = settings.usesLegacyTranscribeEndpoint
         }
+        .onDisappear {
+            micTest.stopAndCleanup()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .jotDefaultInputChanged).receive(on: RunLoop.main)) { _ in
-            inputs = AudioInputDevices.list()
-            currentSystemMicName = AudioInputDevices.currentDefaultName()
+            refreshAudioDevices(mergeNew: false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .jotAudioDevicesChanged).receive(on: RunLoop.main)) { _ in
+            refreshAudioDevices(mergeNew: true)
         }
         .onReceive(NotificationCenter.default.publisher(for: .gtSettingDidChange).receive(on: RunLoop.main)) { note in
-            if note.object as? String == "preferredInputDeviceUID" {
-                preferredInputUID = settings.preferredInputDeviceUID
+            let changedKey = note.object as? String
+            if changedKey == SettingsStore.micPriorityListKey || changedKey == "preferredInputDeviceUID" {
+                micPriorityEntries = settings.micPriorityList(connectedDevices: connectedDevices)
             }
-            if note.object as? String == "restoreMicAfterDictation" {
+            if changedKey == "restoreMicAfterDictation" {
                 restoreMic = settings.restoreMicAfterDictation
             }
-            if note.object as? String == "smartTranscription" {
+            if changedKey == "smartTranscription" {
                 smartTranscription = settings.smartTranscriptionEnabled
             }
-            if note.object as? String == "liveTranscription" {
+            if changedKey == "liveTranscription" {
                 liveTranscription = settings.liveTranscription
             }
-            if note.object as? String == "legacyTranscribeEndpoint" {
+            if changedKey == "legacyTranscribeEndpoint" {
                 legacyEndpoint = settings.usesLegacyTranscribeEndpoint
             }
             // Auto-degrade flips this one off after three gate trips, so a stale
             // ON toggle would make the user's next tap a silent no-op.
-            if note.object as? String == "smartCleanupPass" {
+            if changedKey == "smartCleanupPass" {
                 cleanupPass = settings.smartCleanupPassEnabled
             }
             // jot://set drives this headlessly in DEBUG — the pane must not show
             // a stale toggle after the flag moved underneath it.
-            if note.object as? String == "experimentalNoiseHandling" {
+            if changedKey == "experimentalNoiseHandling" {
                 noiseHandling = settings.experimentalNoiseHandling
             }
+        }
+    }
+
+    private func refreshAudioDevices(mergeNew: Bool) {
+        let liveDevices = AudioInputDevices.list()
+        connectedDevices = liveDevices
+        currentSystemMicName = AudioInputDevices.currentDefaultName()
+        if mergeNew {
+            micPriorityEntries = settings.mergeConnectedDevices(liveDevices, persist: true)
+        } else {
+            micPriorityEntries = settings.micPriorityList(connectedDevices: liveDevices)
         }
     }
 }

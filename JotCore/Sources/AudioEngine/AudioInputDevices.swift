@@ -20,6 +20,11 @@ public extension Notification.Name {
     /// unplugged, picker used). Anything holding device-specific state — a
     /// prewarmed capture graph, a menu checkmark — must refresh.
     static let jotDefaultInputChanged = Notification.Name("com.ammaar.jot.default-input-changed")
+
+    /// The list of connected CoreAudio devices changed (microphone plugged in
+    /// or unplugged). Settings UI and priority resolvers observe this to update
+    /// live connection state without polling.
+    static let jotAudioDevicesChanged = Notification.Name("com.ammaar.jot.audio-devices-changed")
 }
 
 /// Enumerates input devices and gets/sets the SYSTEM default input.
@@ -34,6 +39,33 @@ public enum AudioInputDevices {
         public let id: AudioDeviceID
         public let name: String
         public let uid: String
+        public let transportLabel: String?
+
+        public init(
+            id: AudioDeviceID,
+            name: String,
+            uid: String,
+            transportLabel: String? = nil
+        ) {
+            self.id = id
+            self.name = name
+            self.uid = uid
+            self.transportLabel = transportLabel
+        }
+
+        /// Display title combining device name and transport/identifier suffix,
+        /// e.g. `"Internal Microphone (Built-in)"` or `"Razer Seiren Mini (1532:0531)"`.
+        public var displayName: String {
+            Self.formatDisplayName(name: name, transportLabel: transportLabel)
+        }
+
+        public static func formatDisplayName(name: String, transportLabel: String?) -> String {
+            guard let label = transportLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !label.isEmpty else {
+                return name
+            }
+            return "\(name) (\(label))"
+        }
     }
 
     public static func list() -> [Device] {
@@ -52,14 +84,16 @@ public enum AudioInputDevices {
         }
         return ids.compactMap { id in
             guard hasInputStreams(id), let name = name(of: id), let uid = uid(of: id) else { return nil }
-            return Device(id: id, name: name, uid: uid)
+            let label = transportLabel(of: id, uid: uid)
+            return Device(id: id, name: name, uid: uid, transportLabel: label)
         }
     }
 
     private static let monitoringLock = NSLock()
     private static var isMonitoringDefaultChanges = false
 
-    /// Signal, never poll: CoreAudio tells us when the default input moves.
+    /// Signal, never poll: CoreAudio tells us when the default input moves or
+    /// when audio hardware is connected/disconnected.
     /// Idempotent — calling more than once does not register duplicate listeners.
     public static func startMonitoringDefaultChanges() {
         monitoringLock.lock()
@@ -70,15 +104,26 @@ public enum AudioInputDevices {
         isMonitoringDefaultChanges = true
         monitoringLock.unlock()
 
-        var address = AudioObjectPropertyAddress(
+        var defaultAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
         AudioObjectAddPropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject), &address, DispatchQueue.main
+            AudioObjectID(kAudioObjectSystemObject), &defaultAddress, DispatchQueue.main
         ) { _, _ in
             NotificationCenter.default.post(name: .jotDefaultInputChanged, object: nil)
+        }
+
+        var devicesAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject), &devicesAddress, DispatchQueue.main
+        ) { _, _ in
+            NotificationCenter.default.post(name: .jotAudioDevicesChanged, object: nil)
         }
     }
 
@@ -138,7 +183,8 @@ public enum AudioInputDevices {
     /// Looks up the device with the given persistent CoreAudio UID in O(1).
     public static func device(forUID uid: String) -> Device? {
         guard let deviceID = id(for: uid), let name = name(of: deviceID) else { return nil }
-        return Device(id: deviceID, name: name, uid: uid)
+        let label = transportLabel(of: deviceID, uid: uid)
+        return Device(id: deviceID, name: name, uid: uid, transportLabel: label)
     }
 
     @discardableResult
@@ -183,6 +229,22 @@ public enum AudioInputDevices {
         return cfUID as String
     }
 
+    /// Queries the model UID of an audio device (often contains USB VID:PID on macOS).
+    public static func modelUID(of id: AudioDeviceID) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyModelUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var model: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &model) == noErr,
+              let cfModel = model?.takeRetainedValue() else {
+            return nil
+        }
+        return cfModel as String
+    }
+
     /// Queries the transport type of an audio device (e.g. Built-in, Bluetooth, USB).
     public static func transportType(of id: AudioDeviceID) -> UInt32? {
         var address = AudioObjectPropertyAddress(
@@ -196,6 +258,75 @@ public enum AudioInputDevices {
             return nil
         }
         return transport
+    }
+
+    /// Human-readable transport or USB VID:PID suffix for display beside a device name.
+    public static func transportLabel(of id: AudioDeviceID, uid: String? = nil) -> String? {
+        let transport = transportType(of: id)
+        let resolvedUID = uid ?? Self.uid(of: id)
+        let model = modelUID(of: id)
+        return transportLabel(for: transport, uid: resolvedUID, modelUID: model)
+    }
+
+    /// Pure formatter mapping CoreAudio transport types and optional UID/modelUID
+    /// strings to clean UI labels (`"Built-in"`, `"Bluetooth"`, `"Virtual"`,
+    /// `"1532:0531"`, `"USB"`, etc.).
+    public static func transportLabel(
+        for transport: UInt32?,
+        uid: String? = nil,
+        modelUID: String? = nil
+    ) -> String? {
+        guard let transport else { return nil }
+        switch transport {
+        case kAudioDeviceTransportTypeBuiltIn:
+            return "Built-in"
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE:
+            return "Bluetooth"
+        case kAudioDeviceTransportTypeVirtual:
+            return "Virtual"
+        case kAudioDeviceTransportTypeAggregate:
+            return "Aggregate"
+        case kAudioDeviceTransportTypeUSB:
+            if let usbID = extractUSBVendorProductID(from: modelUID) ?? extractUSBVendorProductID(from: uid) {
+                return usbID
+            }
+            return "USB"
+        case kAudioDeviceTransportTypeContinuityCaptureWired,
+             kAudioDeviceTransportTypeContinuityCaptureWireless:
+            return "Continuity"
+        case kAudioDeviceTransportTypeDisplayPort, kAudioDeviceTransportTypeHDMI:
+            return "Display"
+        case kAudioDeviceTransportTypeThunderbolt:
+            return "Thunderbolt"
+        case kAudioDeviceTransportTypeAirPlay:
+            return "AirPlay"
+        case kAudioDeviceTransportTypePCI:
+            return "PCI"
+        case kAudioDeviceTransportTypeFireWire:
+            return "FireWire"
+        case kAudioDeviceTransportTypeAVB:
+            return "AVB"
+        default:
+            return nil
+        }
+    }
+
+    /// Extracts a lowercase `xxxx:yyyy` USB vendor/product identifier from a
+    /// CoreAudio device UID or model UID when present (e.g. `"1532:0531"`).
+    public static func extractUSBVendorProductID(from raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        // Match colon- or underscore-delimited 4-hex-digit pairs such as
+        // "...:1532:0531:..." or "USB_1532_0531" without matching longer hex strings.
+        let pattern = #"(?:^|[:_\-\s])([0-9A-Fa-f]{4})[:_]([0-9A-Fa-f]{4})(?:$|[:_\-\s])"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        guard let match = regex.firstMatch(in: raw, range: range),
+              match.numberOfRanges >= 3,
+              let vidRange = Range(match.range(at: 1), in: raw),
+              let pidRange = Range(match.range(at: 2), in: raw) else {
+            return nil
+        }
+        return "\(raw[vidRange].lowercased()):\(raw[pidRange].lowercased())"
     }
 
     /// Whether the device is attached via Bluetooth (classic or LE).

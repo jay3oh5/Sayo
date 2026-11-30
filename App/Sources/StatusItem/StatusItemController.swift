@@ -290,13 +290,15 @@ final class StatusItemController: NSObject {
     }
 
     @objc private func selectSystemDefaultMic() {
-        SettingsStore().setPreferredInputDeviceUID(nil)
+        SettingsStore().promoteMicrophoneToTop(uid: nil, connectedDevices: AudioInputDevices.list())
     }
 
     @objc private func selectMicrophone(_ sender: NSMenuItem) {
         guard let uid = sender.representedObject as? String else { return }
-        SettingsStore().setPreferredInputDeviceUID(uid)
-        AudioInputDevices.setDefault(uid: uid)
+        SettingsStore().promoteMicrophoneToTop(uid: uid, connectedDevices: AudioInputDevices.list())
+        if !AudioInputDevices.isBluetooth(uid: uid) {
+            AudioInputDevices.setDefault(uid: uid)
+        }
     }
 }
 
@@ -314,9 +316,9 @@ extension StatusItemController: NSMenuDelegate {
         guard menu.title == "Microphone" else { return }
         menu.removeAllItems()
         let settings = SettingsStore()
-        let preferredUID = settings.preferredInputDeviceUID
-        let currentSystemName = AudioInputDevices.currentDefaultName() ?? "Default"
         let devices = AudioInputDevices.list()
+        let resolved = settings.resolveMicrophone(connectedDevices: devices)
+        let currentSystemName = AudioInputDevices.currentDefaultName() ?? "Default"
 
         let systemItem = NSMenuItem(
             title: "System Default (\(currentSystemName))",
@@ -324,7 +326,7 @@ extension StatusItemController: NSMenuDelegate {
             keyEquivalent: ""
         )
         systemItem.target = self
-        systemItem.state = (preferredUID == nil) ? .on : .off
+        systemItem.state = (resolved == .systemDefault) ? .on : .off
         menu.addItem(systemItem)
 
         menu.addItem(.separator())
@@ -336,15 +338,17 @@ extension StatusItemController: NSMenuDelegate {
             return
         }
         for device in devices {
-            let item = NSMenuItem(title: device.name, action: #selector(selectMicrophone(_:)), keyEquivalent: "")
+            let item = NSMenuItem(title: device.displayName, action: #selector(selectMicrophone(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = device.uid
-            item.state = (preferredUID == device.uid) ? .on : .off
+            item.state = (resolved.targetDeviceUID == device.uid) ? .on : .off
             menu.addItem(item)
         }
         menu.addItem(.separator())
         let note = NSMenuItem(
-            title: preferredUID == nil ? "Uses your Mac's default microphone" : "Always dictates with this microphone",
+            title: resolved == .systemDefault
+                ? "Uses your Mac's default microphone"
+                : "Priority #1 — manage order in Settings → Dictation",
             action: nil,
             keyEquivalent: ""
         )

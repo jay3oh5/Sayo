@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import CoreAudio
 import Foundation
 
 public extension Notification.Name {
@@ -29,10 +30,73 @@ public extension Notification.Name {
     static let gtSmartFormattingAutoDegraded = Notification.Name("com.ammaar.jot.auto-degraded")
 }
 
+/// An entry in Sayo's ordered microphone priority list.
+/// Persists last-known name and transport suffix so unplugged devices remain
+/// identifiable in place until reconnected or explicitly removed.
+public struct MicPriorityEntry: Codable, Equatable, Identifiable, Sendable {
+    /// Sentinel UID representing macOS's current system default input device.
+    public static let systemDefaultUID = "__system_default__"
+
+    public let uid: String
+    public var name: String
+    public var transportLabel: String?
+
+    public var id: String { uid }
+    public var isSystemDefault: Bool { uid == Self.systemDefaultUID }
+
+    public init(uid: String, name: String, transportLabel: String? = nil) {
+        self.uid = uid
+        self.name = name
+        self.transportLabel = transportLabel
+    }
+
+    public init(device: AudioInputDevices.Device) {
+        self.uid = device.uid
+        self.name = device.name
+        self.transportLabel = device.transportLabel
+    }
+
+    public static var systemDefault: MicPriorityEntry {
+        MicPriorityEntry(uid: systemDefaultUID, name: "System default", transportLabel: nil)
+    }
+
+    /// Display label matching the Settings UI: `"System default"` for the
+    /// sentinel entry, or `"Name (Transport)"` / `"Name"` for hardware entries.
+    public var displayTitle: String {
+        if isSystemDefault { return "System default" }
+        return AudioInputDevices.Device.formatDisplayName(name: name, transportLabel: transportLabel)
+    }
+}
+
+/// Outcome of resolving `micPriorityList` against currently available input devices.
+public enum ResolvedMicrophone: Equatable, Sendable {
+    /// A specific connected device outranked `"System default"` and won.
+    case device(MicPriorityEntry)
+    /// `"System default"` was reached first (or no higher-priority mic is connected).
+    case systemDefault
+
+    /// Persistent CoreAudio UID to switch to, or `nil` when using system default.
+    public var targetDeviceUID: String? {
+        switch self {
+        case .device(let entry): return entry.uid
+        case .systemDefault: return nil
+        }
+    }
+
+    /// The priority entry ID (`uid`) that should display the green `In use` badge.
+    public var activeEntryID: String {
+        switch self {
+        case .device(let entry): return entry.uid
+        case .systemDefault: return MicPriorityEntry.systemDefaultUID
+        }
+    }
+}
+
 /// UserDefaults-backed settings (M3 minimal; the Settings UI lands at M7).
 /// Endpoint + model IDs are overridable because preview models get renamed.
 public struct SettingsStore: Sendable {
     private static let defaults = UserDefaults.standard
+    public static let micPriorityListKey = "micPriorityList"
 
     public init() {}
 
@@ -135,7 +199,10 @@ public struct SettingsStore: Sendable {
         (Self.defaults.string(forKey: "hotkeyKey")).flatMap(HotkeyKey.init(rawValue:)) ?? .fn
     }
 
-    /// Persistent UID of the preferred microphone, or nil for "System Default".
+    // MARK: - Microphone priority list
+
+    /// Legacy single-device preference kept for first-read migration into
+    /// `micPriorityList`. Prefer `micPriorityList` and `resolveMicrophone(...)`.
     public var preferredInputDeviceUID: String? {
         Self.defaults.string(forKey: "preferredInputDeviceUID")
     }
@@ -144,8 +211,212 @@ public struct SettingsStore: Sendable {
         Self.set(uid, forKey: "preferredInputDeviceUID")
     }
 
+    /// Ordered priority list of microphones (always includes `"System default"`).
+    /// On first read when empty/absent, automatically migrates any legacy
+    /// `preferredInputDeviceUID` to position 1 followed by `"System default"` and
+    /// currently connected audio input devices.
+    public var micPriorityList: [MicPriorityEntry] {
+        if let stored = Self.loadStoredMicPriorityList(), !stored.isEmpty {
+            return Self.normalizedPriorityList(stored)
+        }
+        return micPriorityList(connectedDevices: AudioInputDevices.list())
+    }
+
+    /// Reads the persisted priority list, migrating from legacy
+    /// `preferredInputDeviceUID` using `connectedDevices` on first read if empty.
+    public func micPriorityList(connectedDevices: [AudioInputDevices.Device]) -> [MicPriorityEntry] {
+        if let stored = Self.loadStoredMicPriorityList(), !stored.isEmpty {
+            return Self.normalizedPriorityList(stored)
+        }
+        let migrated = Self.buildMigratedPriorityList(
+            legacyPreferredUID: Self.defaults.string(forKey: "preferredInputDeviceUID"),
+            connectedDevices: connectedDevices
+        )
+        Self.persistMicPriorityListSilently(migrated)
+        return migrated
+    }
+
+    /// Replaces and persists the priority list (deduplicating UIDs and guaranteeing
+    /// `"System default"` is always present), posting `.gtSettingDidChange`.
+    public func setMicPriorityList(_ entries: [MicPriorityEntry]) {
+        let normalized = Self.normalizedPriorityList(entries)
+        if let data = try? JSONEncoder().encode(normalized) {
+            Self.set(data, forKey: Self.micPriorityListKey)
+        }
+    }
+
+    /// Merges currently connected devices into the priority list without losing
+    /// the order of remembered devices: updates name/transport metadata for known
+    /// UIDs and appends newly discovered devices to the bottom.
+    @discardableResult
+    public func mergeConnectedDevices(
+        _ connectedDevices: [AudioInputDevices.Device],
+        persist: Bool = true
+    ) -> [MicPriorityEntry] {
+        let current = micPriorityList(connectedDevices: connectedDevices)
+        let merged = Self.merging(priorityList: current, with: connectedDevices)
+        if persist, merged != current {
+            setMicPriorityList(merged)
+        }
+        return merged
+    }
+
+    /// Promotes the given device UID (or `"System default"` when `uid == nil`)
+    /// to priority #1, preserving the relative order of all other entries.
+    @discardableResult
+    public func promoteMicrophoneToTop(
+        uid: String?,
+        connectedDevices: [AudioInputDevices.Device] = AudioInputDevices.list()
+    ) -> [MicPriorityEntry] {
+        var list = micPriorityList(connectedDevices: connectedDevices)
+        let targetUID = uid ?? MicPriorityEntry.systemDefaultUID
+        if let idx = list.firstIndex(where: { $0.uid == targetUID }) {
+            let entry = list.remove(at: idx)
+            list.insert(entry, at: 0)
+        } else if let uid {
+            if let connected = connectedDevices.first(where: { $0.uid == uid }) {
+                list.insert(MicPriorityEntry(device: connected), at: 0)
+            } else {
+                list.insert(MicPriorityEntry(uid: uid, name: uid, transportLabel: nil), at: 0)
+            }
+        } else {
+            list.insert(.systemDefault, at: 0)
+        }
+        setMicPriorityList(list)
+        return Self.normalizedPriorityList(list)
+    }
+
+    /// Resolves the highest-priority connected microphone against `connectedDevices`.
+    /// Returns `.systemDefault` if `"System default"` is reached before any connected
+    /// hardware device or if no ranked device is currently connected.
+    public func resolveMicrophone(connectedDevices: [AudioInputDevices.Device]) -> ResolvedMicrophone {
+        let list = micPriorityList(connectedDevices: connectedDevices)
+        return Self.resolveMicrophone(priorityList: list, connectedDevices: connectedDevices)
+    }
+
+    /// Fast O(1)-per-entry resolution using CoreAudio UID translation directly
+    /// (`AudioInputDevices.id(for:)`) so dictation start and route-change handlers
+    /// never have to enumerate all devices. Returns `nil` when `"System default"`
+    /// wins (or when no higher-priority device is currently connected).
+    public func resolveActiveMicrophoneID(
+        lookupID: (String) -> AudioDeviceID? = AudioInputDevices.id(for:)
+    ) -> (uid: String, id: AudioDeviceID)? {
+        for entry in micPriorityList {
+            if entry.isSystemDefault {
+                return nil
+            }
+            if let deviceID = lookupID(entry.uid) {
+                return (entry.uid, deviceID)
+            }
+        }
+        return nil
+    }
+
+    /// Pure priority resolver: walks `priorityList` in order and returns the first
+    /// entry that is currently connected, stopping immediately at `"System default"`.
+    public static func resolveMicrophone(
+        priorityList: [MicPriorityEntry],
+        connectedDevices: [AudioInputDevices.Device]
+    ) -> ResolvedMicrophone {
+        let connectedByUID = Dictionary(
+            connectedDevices.map { ($0.uid, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        for entry in priorityList {
+            if entry.isSystemDefault {
+                return .systemDefault
+            }
+            if let live = connectedByUID[entry.uid] {
+                return .device(MicPriorityEntry(device: live))
+            }
+        }
+        return .systemDefault
+    }
+
+    /// Pure helper that builds an initial migrated priority list from an optional
+    /// legacy `preferredInputDeviceUID` and the currently connected devices.
+    public static func buildMigratedPriorityList(
+        legacyPreferredUID: String?,
+        connectedDevices: [AudioInputDevices.Device]
+    ) -> [MicPriorityEntry] {
+        var result: [MicPriorityEntry] = []
+        let trimmedLegacy = legacyPreferredUID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let legacyUID = trimmedLegacy, !legacyUID.isEmpty, legacyUID != MicPriorityEntry.systemDefaultUID {
+            if let connected = connectedDevices.first(where: { $0.uid == legacyUID }) {
+                result.append(MicPriorityEntry(device: connected))
+            } else {
+                result.append(MicPriorityEntry(uid: legacyUID, name: legacyUID, transportLabel: nil))
+            }
+        }
+        result.append(.systemDefault)
+        for device in connectedDevices {
+            if !result.contains(where: { $0.uid == device.uid }) {
+                result.append(MicPriorityEntry(device: device))
+            }
+        }
+        return normalizedPriorityList(result)
+    }
+
+    /// Pure helper that refreshes metadata for known devices and appends newly
+    /// connected devices without changing the order of existing entries.
+    public static func merging(
+        priorityList: [MicPriorityEntry],
+        with connectedDevices: [AudioInputDevices.Device]
+    ) -> [MicPriorityEntry] {
+        let connectedByUID = Dictionary(
+            connectedDevices.map { ($0.uid, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var merged = normalizedPriorityList(priorityList).map { entry -> MicPriorityEntry in
+            guard !entry.isSystemDefault, let live = connectedByUID[entry.uid] else {
+                return entry
+            }
+            return MicPriorityEntry(device: live)
+        }
+        var seen = Set(merged.map(\.uid))
+        for device in connectedDevices where !seen.contains(device.uid) {
+            seen.insert(device.uid)
+            merged.append(MicPriorityEntry(device: device))
+        }
+        return normalizedPriorityList(merged)
+    }
+
+    /// Deduplicates entries by `uid` and guarantees the `"System default"`
+    /// sentinel is always present and canonically titled.
+    public static func normalizedPriorityList(_ entries: [MicPriorityEntry]) -> [MicPriorityEntry] {
+        var seen = Set<String>()
+        var normalized: [MicPriorityEntry] = []
+        var hasSystemDefault = false
+
+        for entry in entries {
+            guard !entry.uid.isEmpty, !seen.contains(entry.uid) else { continue }
+            seen.insert(entry.uid)
+            if entry.isSystemDefault {
+                hasSystemDefault = true
+                normalized.append(.systemDefault)
+            } else {
+                normalized.append(entry)
+            }
+        }
+        if !hasSystemDefault {
+            normalized.append(.systemDefault)
+        }
+        return normalized
+    }
+
+    private static func loadStoredMicPriorityList() -> [MicPriorityEntry]? {
+        guard let data = defaults.data(forKey: micPriorityListKey) else { return nil }
+        return try? JSONDecoder().decode([MicPriorityEntry].self, from: data)
+    }
+
+    private static func persistMicPriorityListSilently(_ entries: [MicPriorityEntry]) {
+        if let data = try? JSONEncoder().encode(entries) {
+            defaults.set(data, forKey: micPriorityListKey)
+        }
+    }
+
     /// Whether to restore the previous macOS input device after dictation ends
-    /// if Jot had temporarily switched to the preferred microphone.
+    /// if Sayo had temporarily switched to a higher-priority microphone.
     public var restoreMicAfterDictation: Bool {
         Self.defaults.object(forKey: "restoreMicAfterDictation") as? Bool ?? true
     }

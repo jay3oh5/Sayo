@@ -48,6 +48,7 @@ final class DictationController {
     private var notificationTokens: [NSObjectProtocol] = []
     private var workspaceTokens: [NSObjectProtocol] = []
     private var micReassertTimestamps: [Date] = []
+    private var suppressReassertUntil: Date = .distantPast
     private var pendingHandsFreeEarcon = false
 
     var onStatusChange: ((String) -> Void)?
@@ -154,18 +155,14 @@ final class DictationController {
 
     private func prepareMicrophoneForDictation() {
         let settings = SettingsStore()
-        guard let preferredUID = settings.preferredInputDeviceUID, !preferredUID.isEmpty else {
+        guard let target = settings.resolveActiveMicrophoneID() else {
             return
         }
         guard let currentUID = AudioInputDevices.currentDefaultUID() else { return }
-        if currentUID != preferredUID {
-            if let deviceID = AudioInputDevices.id(for: preferredUID) {
-                Log.audio.info("Dictation starting — switching input to preferred mic: \(preferredUID, privacy: .public)")
-                previousSystemDeviceUID = currentUID
-                AudioInputDevices.setDefault(id: deviceID)
-            } else {
-                Log.audio.warning("Preferred mic \(preferredUID, privacy: .public) disconnected — using system default")
-            }
+        if currentUID != target.uid {
+            Log.audio.info("Dictation starting — switching input to priority mic: \(target.uid, privacy: .public)")
+            previousSystemDeviceUID = currentUID
+            AudioInputDevices.setDefault(id: target.id)
         }
     }
 
@@ -174,6 +171,8 @@ final class DictationController {
         previousSystemDeviceUID = nil
         let settings = SettingsStore()
         guard settings.restoreMicAfterDictation else { return }
+        // Avoid fighting our own intentional restore in the .jotDefaultInputChanged listener.
+        suppressReassertUntil = Date().addingTimeInterval(1.5)
         Log.audio.info("Dictation ended — restoring previous input mic: \(previousUID, privacy: .public)")
         AudioInputDevices.setDefault(uid: previousUID)
     }
@@ -254,26 +253,34 @@ final class DictationController {
             Task { @MainActor in
                 guard let self else { return }
                 let settings = SettingsStore()
-                if let preferredUID = settings.preferredInputDeviceUID,
-                   !preferredUID.isEmpty,
+                if Date() >= self.suppressReassertUntil,
+                   let target = settings.resolveActiveMicrophoneID(),
                    let currentUID = AudioInputDevices.currentDefaultUID(),
-                   currentUID != preferredUID,
-                   let preferredID = AudioInputDevices.id(for: preferredUID) {
+                   currentUID != target.uid,
+                   (self.isRecording || !AudioInputDevices.isBluetooth(id: target.id)) {
                     // Circuit breaker: if another app or the OS keeps switching the
                     // default input, back off instead of fighting in an infinite loop.
                     let now = Date()
                     self.micReassertTimestamps.removeAll { now.timeIntervalSince($0) > 5.0 }
                     if self.micReassertTimestamps.count < 3 {
                         self.micReassertTimestamps.append(now)
-                        Log.audio.info("default input changed to \(currentUID, privacy: .public) — re-asserting preferred mic \(preferredUID, privacy: .public)")
-                        AudioInputDevices.setDefault(id: preferredID)
+                        Log.audio.info("default input changed to \(currentUID, privacy: .public) — re-asserting priority mic \(target.uid, privacy: .public)")
+                        AudioInputDevices.setDefault(id: target.id)
                         return
                     } else {
-                        Log.audio.warning("default input fighting detected — pausing preferred-mic re-assertion for 5s")
+                        Log.audio.warning("default input fighting detected — pausing priority-mic re-assertion for 5s")
                     }
                 }
                 Log.audio.info("default input changed — refreshing the warm capture graph")
                 self.warmEngines.refresh()
+            }
+        })
+        notificationTokens.append(NotificationCenter.default.addObserver(forName: .jotAudioDevicesChanged, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if !self.isRecording {
+                    self.warmEngines.refresh()
+                }
             }
         })
 
@@ -378,13 +385,12 @@ final class DictationController {
             stopAccessibilityMonitoring()
 
             let settings = SettingsStore()
-            if let preferredUID = settings.preferredInputDeviceUID,
-               !preferredUID.isEmpty,
+            if let target = settings.resolveActiveMicrophoneID(),
+               !AudioInputDevices.isBluetooth(id: target.id),
                let currentUID = AudioInputDevices.currentDefaultUID(),
-               currentUID != preferredUID,
-               AudioInputDevices.device(forUID: preferredUID) != nil {
-                Log.audio.info("activateEngine: enforcing preferred mic \(preferredUID, privacy: .public)")
-                AudioInputDevices.setDefault(uid: preferredUID)
+               currentUID != target.uid {
+                Log.audio.info("activateEngine: enforcing priority mic \(target.uid, privacy: .public)")
+                AudioInputDevices.setDefault(id: target.id)
             }
 
             if KeychainStore.loadAPIKey() == nil {
@@ -484,11 +490,14 @@ final class DictationController {
             if engineActive, KeychainStore.loadAPIKey() != nil {
                 onStatusChange?("Ready — hold \(SettingsStore().hotkeyKey.displayName) to dictate")
             }
-        case "preferredInputDeviceUID":
+        case SettingsStore.micPriorityListKey, "preferredInputDeviceUID":
             let settings = SettingsStore()
-            if let uid = settings.preferredInputDeviceUID {
-                AudioInputDevices.setDefault(uid: uid)
+            if let target = settings.resolveActiveMicrophoneID(),
+               !AudioInputDevices.isBluetooth(id: target.id),
+               AudioInputDevices.currentDefaultUID() != target.uid {
+                AudioInputDevices.setDefault(id: target.id)
             }
+            warmEngines.refresh()
         case "accessibility":
             // Granted mid-onboarding: wake the engine so the Try-It screen works.
             if !engineActive {
