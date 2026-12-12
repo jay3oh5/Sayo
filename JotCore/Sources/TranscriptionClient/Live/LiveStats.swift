@@ -50,27 +50,48 @@ public struct LiveStats: @unchecked Sendable {
     private static let consecutiveKey = "liveConsecutiveFailures"
 
     private let defaults: UserDefaults
-    public init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+    private let keyPrefix: String
+
+    /// Creates a `LiveStats` store. When `model` is provided, counters and
+    /// consecutive-failure streaks are scoped to that model so switching live
+    /// models never inherits another model's failure streak or pollutes its rate.
+    public init(defaults: UserDefaults = .standard, model: String? = nil) {
+        self.defaults = defaults
+        if let model = model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+            self.keyPrefix = "liveModel_\(model)_"
+        } else {
+            self.keyPrefix = ""
+        }
+    }
+
+    private func scoped(_ baseKey: String) -> String {
+        keyPrefix + baseKey
+    }
 
     public func recordSuccess() {
-        defaults.set(defaults.integer(forKey: Self.attemptsKey) + 1, forKey: Self.attemptsKey)
-        defaults.set(defaults.integer(forKey: Self.successesKey) + 1, forKey: Self.successesKey)
-        defaults.set(0, forKey: Self.consecutiveKey)
+        let attemptsKey = scoped(Self.attemptsKey)
+        let successesKey = scoped(Self.successesKey)
+        let consecutiveKey = scoped(Self.consecutiveKey)
+        defaults.set(defaults.integer(forKey: attemptsKey) + 1, forKey: attemptsKey)
+        defaults.set(defaults.integer(forKey: successesKey) + 1, forKey: successesKey)
+        defaults.set(0, forKey: consecutiveKey)
     }
 
     public func recordFallback(_ reason: Fallback) {
-        defaults.set(defaults.integer(forKey: Self.attemptsKey) + 1, forKey: Self.attemptsKey)
-        let key = Self.reasonPrefix + reason.rawValue
-        defaults.set(defaults.integer(forKey: key) + 1, forKey: key)
-        defaults.set(defaults.integer(forKey: Self.consecutiveKey) + 1, forKey: Self.consecutiveKey)
+        let attemptsKey = scoped(Self.attemptsKey)
+        let reasonKey = scoped(Self.reasonPrefix + reason.rawValue)
+        let consecutiveKey = scoped(Self.consecutiveKey)
+        defaults.set(defaults.integer(forKey: attemptsKey) + 1, forKey: attemptsKey)
+        defaults.set(defaults.integer(forKey: reasonKey) + 1, forKey: reasonKey)
+        defaults.set(defaults.integer(forKey: consecutiveKey) + 1, forKey: consecutiveKey)
     }
 
-    public var attempts: Int { defaults.integer(forKey: Self.attemptsKey) }
-    public var successes: Int { defaults.integer(forKey: Self.successesKey) }
-    public var consecutiveFailures: Int { defaults.integer(forKey: Self.consecutiveKey) }
+    public var attempts: Int { defaults.integer(forKey: scoped(Self.attemptsKey)) }
+    public var successes: Int { defaults.integer(forKey: scoped(Self.successesKey)) }
+    public var consecutiveFailures: Int { defaults.integer(forKey: scoped(Self.consecutiveKey)) }
 
     public func count(of reason: Fallback) -> Int {
-        defaults.integer(forKey: Self.reasonPrefix + reason.rawValue)
+        defaults.integer(forKey: scoped(Self.reasonPrefix + reason.rawValue))
     }
 
     /// Stop opening sockets after this many failures in a row.
@@ -85,17 +106,17 @@ public struct LiveStats: @unchecked Sendable {
     public var shouldStopTrying: Bool { consecutiveFailures >= Self.failureLimit }
 
     /// Clears the streak without clearing the history — used when the user turns
-    /// live mode on again, which is an explicit "try once more".
+    /// live mode on again or selects a live model, which is an explicit "try once more".
     public func clearStreak() {
-        defaults.set(0, forKey: Self.consecutiveKey)
+        defaults.set(0, forKey: scoped(Self.consecutiveKey))
     }
 
     public func reset() {
-        defaults.removeObject(forKey: Self.attemptsKey)
-        defaults.removeObject(forKey: Self.successesKey)
-        defaults.removeObject(forKey: Self.consecutiveKey)
+        defaults.removeObject(forKey: scoped(Self.attemptsKey))
+        defaults.removeObject(forKey: scoped(Self.successesKey))
+        defaults.removeObject(forKey: scoped(Self.consecutiveKey))
         for reason in Fallback.allCases {
-            defaults.removeObject(forKey: Self.reasonPrefix + reason.rawValue)
+            defaults.removeObject(forKey: scoped(Self.reasonPrefix + reason.rawValue))
         }
     }
 

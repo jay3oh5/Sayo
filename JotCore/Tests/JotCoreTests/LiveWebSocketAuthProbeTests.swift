@@ -48,7 +48,10 @@ import XCTest
 ///   JOT_LIVE_PROBE=1 GEMINI_API_KEY=... ./scripts/test.sh --filter LiveWebSocketAuthProbe
 final class LiveWebSocketAuthProbeTests: XCTestCase {
 
-    private static let model = "gemini-3.5-transcribe-live"
+    private static var model: String {
+        GeminiClient.sanitizedModelName(ProcessInfo.processInfo.environment["JOT_PROBE_LIVE_MODEL"])
+            ?? LiveTranscriptionModel.default.rawValue
+    }
     private static let host =
         "generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
@@ -68,16 +71,8 @@ final class LiveWebSocketAuthProbeTests: XCTestCase {
     /// silently degraded output to verbatim — HTTP 200, no error, no signal. That
     /// trap is documented at the `transcriptionConfig` chokepoint in GeminiClient.
     /// Until the same pairing is proven safe here, this probe does not send it.
-    private func setupFrame() -> Data {
-        let frame: [String: Any] = [
-            "setup": [
-                "model": "models/\(Self.model)",
-                "generationConfig": ["responseModalities": ["TEXT"]],
-                "inputAudioTranscription": ["mode": "SMART"],
-                "realtimeInputConfig": ["automaticActivityDetection": ["disabled": true]],
-            ],
-        ]
-        return try! JSONSerialization.data(withJSONObject: frame)
+    private func setupFrame(model: String = LiveWebSocketAuthProbeTests.model) -> Data {
+        LiveProtocol.setupFrame(LiveSetup(model: model, smart: true, customVocabulary: []))
     }
 
     private func makeSession() -> URLSession {
@@ -102,14 +97,14 @@ final class LiveWebSocketAuthProbeTests: XCTestCase {
 
     /// Opens the socket, sends the setup frame, and reports the first thing the
     /// server says back. `setupComplete` means the credential was accepted.
-    private func handshake(request: URLRequest) async -> Outcome {
+    private func handshake(request: URLRequest, model: String = LiveWebSocketAuthProbeTests.model) async -> Outcome {
         let session = makeSession()
         let task = session.webSocketTask(with: request)
         task.resume()
         defer { task.cancel(with: .goingAway, reason: nil) }
 
         do {
-            try await task.send(.data(setupFrame()))
+            try await task.send(.data(setupFrame(model: model)))
             let message = try await task.receive()
             let text: String
             switch message {
@@ -200,6 +195,26 @@ final class LiveWebSocketAuthProbeTests: XCTestCase {
                 [probe]          ephemeral token over header-authenticated REST and put
                 [probe]          only that short-lived token in the URL.
                 """)
+        }
+    }
+
+    /// Probes every built-in live model (`gemini-transcribe-live-1`,
+    /// `gemini-3.5-transcribe-live`) with the shipping `LiveProtocol.setupFrame`
+    /// and header authentication.
+    func testAllBuiltInLiveModelsAcceptSetupWithHeaderAuth() async throws {
+        let key = try requireKey()
+        for liveModel in LiveTranscriptionModel.allCases {
+            var request = URLRequest(url: URL(string: "wss://\(Self.host)")!)
+            request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+            let outcome = await handshake(request: request, model: liveModel.rawValue)
+            switch outcome {
+            case .setupComplete(let ack):
+                print("[probe] \(liveModel.rawValue) → setupComplete. \(ack)")
+            case .authRejected(let why):
+                XCTFail("[probe] \(liveModel.rawValue) rejected setup: \(why)")
+            case .transportFailed(let why):
+                throw XCTSkip("[probe] \(liveModel.rawValue) inconclusive transport failure: \(why)")
+            }
         }
     }
 

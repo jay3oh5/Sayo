@@ -432,7 +432,7 @@ private struct APIKeyScreen: View {
                             .foregroundStyle(JotUI.Colors.error)
                     }
                     if noModelAccess {
-                        Text("That key works, but it can't reach Sayo's transcription model yet. Setup continues — ask for access, then try a dictation.")
+                        Text("That key works, but it can't reach Sayo's transcription models yet. Setup continues — check model access or switch models in Settings → Dictation.")
                             .font(JotUI.TypeScale.labelSmall())
                             .foregroundStyle(JotUI.Colors.error)
                             .multilineTextAlignment(.center)
@@ -488,12 +488,28 @@ private struct APIKeyScreen: View {
             }
 
             if check == .valid {
-                // "Your key works" must mean dictation works. Check the model
-                // Jot actually ships on — and only report, never substitute.
-                let config = SettingsStore().geminiConfig
-                noModelAccess = await client.resolveAvailableModel(
-                    from: [config.transcribeModel], endpoint: config.endpoint
-                ) == nil
+                // "Your key works" must mean dictation works. Probe the active
+                // model first, then any other built-in transcription model so a
+                // key that only has access to one generation works immediately.
+                let settings = SettingsStore()
+                let config = settings.geminiConfig
+                var candidates = [config.transcribeModel]
+                for builtIn in BatchTranscriptionModel.allCases where !candidates.contains(builtIn.rawValue) {
+                    candidates.append(builtIn.rawValue)
+                }
+                if let reachable = await client.resolveAvailableModel(from: candidates, endpoint: config.endpoint) {
+                    noModelAccess = false
+                    if reachable != config.transcribeModel,
+                       !settings.hasEffectiveTranscribeModelOverride,
+                       let builtIn = BatchTranscriptionModel(rawValue: reachable) {
+                        settings.setBatchTranscriptionModel(builtIn)
+                        if !settings.hasEffectiveLiveTranscribeModelOverride {
+                            settings.setLiveTranscriptionModel(builtIn.pairedLiveModel)
+                        }
+                    }
+                } else {
+                    noModelAccess = true
+                }
             }
             unverified = (check == .unreachable)
 
@@ -505,12 +521,11 @@ private struct APIKeyScreen: View {
             storedKeyExists = true
             replacing = false
             validating = false
-            // An unreachable check still advances — a captive portal must not
-            // wall someone out of setup — but the notice above says so plainly
-            // rather than implying the key was verified.
-            if unverified {
-                // Let them read it before the screen changes.
-                try? await Task.sleep(nanoseconds: 1_600_000_000)
+            // An unreachable check or missing model access still advances —
+            // a captive portal or pending allowlist must not wall someone out
+            // of setup — but pause briefly so they can read the notice first.
+            if unverified || noModelAccess {
+                try? await Task.sleep(nanoseconds: 1_800_000_000)
             }
             onNext()
         }

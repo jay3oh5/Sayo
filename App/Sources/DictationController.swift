@@ -86,15 +86,17 @@ final class DictationController {
     ) -> LiveTranscribing? {
         let settings = SettingsStore()
         guard settings.liveTranscriptionActive else { return nil }
+        let config = settings.geminiConfig
+        let liveModel = config.liveTranscribeModel
         // A live path that is reliably broken is worse than one that is off: every
         // attempt costs a handshake and then the full upload anyway, so the user
         // pays latency on every dictation for a feature that never delivers. Stop
         // trying after a run of failures; a single success clears the streak, so a
         // bad hotel wifi heals itself without anyone touching a setting.
-        let stats = LiveStats()
+        let stats = LiveStats(model: liveModel)
         if stats.shouldStopTrying {
             Log.transcription.info(
-                "live disabled for now after \(stats.consecutiveFailures) consecutive failures — uploading instead"
+                "live disabled for now for \(liveModel, privacy: .public) after \(stats.consecutiveFailures) consecutive failures — uploading instead"
             )
             return nil
         }
@@ -108,13 +110,17 @@ final class DictationController {
         let session = LiveTranscriptionSession(
             transport: WebSocketTransport(apiKey: { key }),
             setup: LiveSetup(
+                model: liveModel,
                 smart: smart,
                 // The same sanitized terms the batch path biases with, so switching
                 // transports never changes spelling bias or injects raw newlines.
                 customVocabulary: dictionary.sanitizedVocabulary()
             )
         )
-        let baseModelID = "gemini-3.5-transcribe-live"
+        let modeTag = smart
+            ? GeminiClient.TranscriptionMode.smart.rawValue
+            : GeminiClient.TranscriptionMode.verbatim.rawValue
+        let baseModelID = "\(liveModel)/\(modeTag)"
         return LiveTranscriber(
             session: session,
             modelID: baseModelID,
@@ -126,7 +132,8 @@ final class DictationController {
                     context: context,
                     baseModelID: baseModelID
                 )
-            }
+            },
+            stats: stats
         )
     }
 
@@ -1236,9 +1243,11 @@ final class DictationController {
                 ? "Add your Gemini API key in Settings — recording saved to History"
                 : "API key isn't working — saved to History"
         case .modelAccess:
-            return SettingsStore().transcribeModelOverride != nil
-                ? "That model isn't available to your key — check Settings → Advanced. Saved to History"
-                : "Your key can't use the transcription model yet — recording saved to History"
+            let settings = SettingsStore()
+            let model = settings.geminiConfig.transcribeModel
+            return settings.hasEffectiveTranscribeModelOverride
+                ? "Model \"\(model)\" isn't available to your key — check Settings → Advanced. Saved to History"
+                : "Your key can't use \(model) yet — try switching models in Settings → Dictation. Saved to History"
         case .badRequest: return "Gemini rejected the request — saved to History"
         case .rateLimited: return "Rate limited — History will retry it shortly"
         case .noMicrophone: return "No microphone found — connect one to dictate"

@@ -25,7 +25,8 @@ final class SettingsLiveUpdateTests: XCTestCase {
         for key in ["showIdleIndicator", "soundsEnabled", "doubleTapLock", "gateTrips",
                     "experimentalNoiseHandling", "smartTranscription", "smartCleanupPass",
                     "legacyTranscribeEndpoint", "preferredInputDeviceUID", SettingsStore.micPriorityListKey,
-                    "restoreMicAfterDictation", "allowURLAutomation"] {
+                    "restoreMicAfterDictation", "allowURLAutomation",
+                    "batchTranscriptionModel", "liveTranscriptionModel", "liveTranscribeModelOverride"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
     }
@@ -58,6 +59,9 @@ final class SettingsLiveUpdateTests: XCTestCase {
         expectChange(forKey: SettingsStore.micPriorityListKey) { settings.setMicPriorityList([.systemDefault]) }
         expectChange(forKey: "restoreMicAfterDictation") { settings.setRestoreMicAfterDictation(false) }
         expectChange(forKey: "allowURLAutomation") { settings.setAllowURLAutomation(true) }
+        expectChange(forKey: "batchTranscriptionModel") { settings.setBatchTranscriptionModel(.gemini35Transcribe) }
+        expectChange(forKey: "liveTranscriptionModel") { settings.setLiveTranscriptionModel(.gemini35TranscribeLive) }
+        expectChange(forKey: "liveTranscribeModelOverride") { settings.setLiveTranscribeModelOverride("gemini-transcribe-live-1") }
     }
 
     func testManualReEnableClearsGateTrips() {

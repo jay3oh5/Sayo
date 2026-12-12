@@ -31,6 +31,7 @@ public struct DictationRecord: Codable, Equatable, Identifiable, FetchableRecord
     public var cleanedTranscript: String?
     public var errorCode: String?
     public var errorMessage: String?
+    public var modelID: String?
     public var pipelineSeconds: Double?
 
     public var displayText: String {
@@ -53,6 +54,7 @@ public struct DictationRecord: Codable, Equatable, Identifiable, FetchableRecord
         self.cleanedTranscript = meta.cleanedTranscript
         self.errorCode = meta.errorCode
         self.errorMessage = meta.errorMessage
+        self.modelID = meta.modelID
         self.pipelineSeconds = meta.pipelineSeconds
     }
 }
@@ -158,6 +160,11 @@ public final class HistoryStore: @unchecked Sendable {
         migrator.registerMigration("v2-errorMessage") { db in
             try db.alter(table: DictationRecord.databaseTableName) { t in
                 t.add(column: "errorMessage", .text)
+            }
+        }
+        migrator.registerMigration("v3-modelID") { db in
+            try db.alter(table: DictationRecord.databaseTableName) { t in
+                t.add(column: "modelID", .text)
             }
         }
         try migrator.migrate(queue)

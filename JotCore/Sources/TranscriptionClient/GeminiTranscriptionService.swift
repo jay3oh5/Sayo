@@ -57,7 +57,7 @@ public struct GeminiTranscriptionService: TranscriptionServicing {
         )
         // Read once per dictation: a toggle flipped mid-flight must not change
         // the rules this transcript is being produced under.
-        let vocabulary = Self.vocabularyIfEnabled()
+        let vocabulary = Self.vocabularyIfEnabled(forModel: config.transcribeModel)
         let deadline = TimeoutPolicy.overallDeadline(audioDuration: durationSeconds)
         var raw = try await transcribeWithRetry(
             flacData: flacData, config: config, policy: effectivePolicy,
@@ -169,27 +169,37 @@ public struct GeminiTranscriptionService: TranscriptionServicing {
 
     // MARK: - Stages
 
-    /// Vocabulary is suppressed once it has PROVABLY broken a request.
+    /// Vocabulary is suppressed once it has PROVABLY broken a request for a model.
     ///
-    /// Keyed on the vocabulary itself rather than a bare flag: editing the
-    /// Dictionary changes the key and we try again, so one bad entry cannot
-    /// disable the feature until relaunch with nothing telling the user why.
+    /// Keyed on `(model, vocabulary)` rather than a bare flag: editing the
+    /// Dictionary or switching transcription models changes the key and we try
+    /// again, so one bad entry or model quirk cannot disable the feature until
+    /// relaunch with nothing telling the user why.
     private static let vocabularySuppressed = Suppression()
     final class Suppression: @unchecked Sendable {
-        private let lock = NSLock()
-        private var blocked: Int?
-        func isBlocked(_ vocabulary: [String]) -> Bool {
-            lock.lock(); defer { lock.unlock() }
-            return blocked != nil && blocked == vocabulary.hashValue
+        private struct Key: Equatable {
+            let model: String
+            let vocabulary: [String]
         }
-        func block(_ vocabulary: [String]) {
-            lock.lock(); blocked = vocabulary.hashValue; lock.unlock()
+
+        private let lock = NSLock()
+        private var blocked: Key?
+
+        func isBlocked(_ vocabulary: [String], forModel model: String) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            return blocked == Key(model: model, vocabulary: vocabulary)
+        }
+
+        func block(_ vocabulary: [String], forModel model: String) {
+            lock.lock()
+            blocked = Key(model: model, vocabulary: vocabulary)
+            lock.unlock()
         }
     }
 
-    private static func vocabularyIfEnabled() -> [String] {
+    private static func vocabularyIfEnabled(forModel model: String) -> [String] {
         let vocabulary = DictionaryStore().sanitizedVocabulary()
-        return vocabularySuppressed.isBlocked(vocabulary) ? [] : vocabulary
+        return vocabularySuppressed.isBlocked(vocabulary, forModel: model) ? [] : vocabulary
     }
 
     /// The ONE place a transcription request is sent. Every caller — primary,
@@ -228,7 +238,7 @@ public struct GeminiTranscriptionService: TranscriptionServicing {
             // fails, the vocabulary was innocent — and a bad API key returns 400
             // here, not 401, so latching eagerly would disable the Dictionary for
             // the rest of the launch over an auth problem.
-            Self.vocabularySuppressed.block(vocabulary)
+            Self.vocabularySuppressed.block(vocabulary, forModel: config.transcribeModel)
             return text
         }
     }

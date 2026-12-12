@@ -1,0 +1,10 @@
+{
+  "name": "Sayo",
+  "description": "Smart dictation powered by Gemini 3.5 Transcribe — hold a key, speak, and get polished text with Writing Modes, Dictionary, Voice Snippets, and History.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

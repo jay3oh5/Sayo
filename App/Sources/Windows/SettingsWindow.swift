@@ -420,6 +420,12 @@ struct DictationPane: View {
     @State private var liveTranscription = SettingsStore().liveTranscription
     @State private var legacyEndpoint = SettingsStore().usesLegacyTranscribeEndpoint
     @State private var hasCustomEndpoint = SettingsStore().hasCustomEndpointOverride
+    @State private var batchModel = SettingsStore().batchTranscriptionModel
+    @State private var liveModel = SettingsStore().liveTranscriptionModel
+    @State private var hasBatchOverride = SettingsStore().hasEffectiveTranscribeModelOverride
+    @State private var hasLiveOverride = SettingsStore().hasEffectiveLiveTranscribeModelOverride
+    @State private var effectiveBatchModel = SettingsStore().geminiConfig.transcribeModel
+    @State private var effectiveLiveModel = SettingsStore().geminiConfig.liveTranscribeModel
 
     @State private var connectedDevices: [AudioInputDevices.Device] = []
     @State private var micPriorityEntries: [MicPriorityEntry] = []
@@ -521,6 +527,61 @@ struct DictationPane: View {
             }
 
             Section {
+                Picker("Batch model", selection: $batchModel) {
+                    ForEach(BatchTranscriptionModel.allCases) { model in
+                        Text(model.displayName).tag(model)
+                    }
+                }
+                .disabled(hasBatchOverride)
+                .onChange(of: batchModel) { _, model in
+                    guard model != settings.batchTranscriptionModel else { return }
+                    settings.setBatchTranscriptionModel(model)
+                }
+                if hasBatchOverride {
+                    HStack(spacing: JotUI.Spacing.xs) {
+                        Text("Custom override active in Advanced: \(effectiveBatchModel)")
+                            .font(JotUI.TypeScale.labelSmall())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Reset") {
+                            settings.setTranscribeModelOverride(nil)
+                        }
+                        .buttonStyle(.link)
+                        .font(JotUI.TypeScale.labelSmall())
+                    }
+                }
+
+                Picker("Live model", selection: $liveModel) {
+                    ForEach(LiveTranscriptionModel.allCases) { model in
+                        Text(model.displayName).tag(model)
+                    }
+                }
+                .disabled(hasLiveOverride || legacyEndpoint || hasCustomEndpoint)
+                .onChange(of: liveModel) { _, model in
+                    guard model != settings.liveTranscriptionModel else { return }
+                    settings.setLiveTranscriptionModel(model)
+                    LiveStats(model: settings.geminiConfig.liveTranscribeModel).clearStreak()
+                }
+                if hasLiveOverride {
+                    HStack(spacing: JotUI.Spacing.xs) {
+                        Text("Custom override active in Advanced: \(effectiveLiveModel)")
+                            .font(JotUI.TypeScale.labelSmall())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Reset") {
+                            settings.setLiveTranscribeModelOverride(nil)
+                        }
+                        .buttonStyle(.link)
+                        .font(JotUI.TypeScale.labelSmall())
+                    }
+                }
+            } header: {
+                Text("Transcription Models")
+            } footer: {
+                Text("Batch uses \(effectiveBatchModel) for uploads and live fallback. Live streaming uses \(effectiveLiveModel) when enabled below. Pin a custom model ID anytime in Advanced.")
+            }
+
+            Section {
                 Toggle("Smart transcription", isOn: $smartTranscription)
                     .onChange(of: smartTranscription) { _, enabled in
                         settings.setSmartTranscription(enabled)
@@ -545,7 +606,7 @@ struct DictationPane: View {
                         // Switching it on is an explicit "try again" — clear the
                         // streak that suppressed it, but keep the history so the
                         // footer still tells the truth about how it has gone.
-                        if enabled { LiveStats().clearStreak() }
+                        if enabled { LiveStats(model: effectiveLiveModel).clearStreak() }
                     }
                     // The legacy transport and custom API endpoints cannot run
                     // against Google's default Live WebSocket host. Disabling the
@@ -564,8 +625,8 @@ struct DictationPane: View {
                         // Live failing is invisible by design — it just looks like
                         // a slower dictation — so without this the question "is it
                         // actually working?" has no answer.
-                        if let summary = LiveStats().summary {
-                            Text(summary)
+                        if let summary = LiveStats(model: effectiveLiveModel).summary {
+                            Text("\(effectiveLiveModel): \(summary)")
                         }
                     }
                 }
@@ -580,6 +641,7 @@ struct DictationPane: View {
             pillPlacement = settings.pillPlacement
             duckAudio = settings.duckAudioWhileDictating
             duckingLevel = Double(settings.audioDuckingLevel)
+            syncModelState()
         }
         .onDisappear {
             micTest.stopAndCleanup()
@@ -619,6 +681,12 @@ struct DictationPane: View {
             if changedKey == "endpointOverride" {
                 hasCustomEndpoint = settings.hasCustomEndpointOverride
             }
+            if changedKey == "batchTranscriptionModel"
+                || changedKey == "liveTranscriptionModel"
+                || changedKey == "transcribeModelOverride"
+                || changedKey == "liveTranscribeModelOverride" {
+                syncModelState()
+            }
             // Auto-degrade flips this one off after three gate trips, so a stale
             // ON toggle would make the user's next tap a silent no-op.
             if changedKey == "smartCleanupPass" {
@@ -630,6 +698,16 @@ struct DictationPane: View {
                 noiseHandling = settings.experimentalNoiseHandling
             }
         }
+    }
+
+    private func syncModelState() {
+        batchModel = settings.batchTranscriptionModel
+        liveModel = settings.liveTranscriptionModel
+        hasBatchOverride = settings.hasEffectiveTranscribeModelOverride
+        hasLiveOverride = settings.hasEffectiveLiveTranscribeModelOverride
+        let config = settings.geminiConfig
+        effectiveBatchModel = config.transcribeModel
+        effectiveLiveModel = config.liveTranscribeModel
     }
 
     private func refreshAudioDevices(mergeNew: Bool) {
@@ -714,7 +792,10 @@ struct AdvancedPane: View {
     @State private var confirmingRemoveKey = false
     @State private var endpoint = SettingsStore().endpointOverride ?? ""
     @State private var transcribeModel = SettingsStore().transcribeModelOverride ?? ""
+    @State private var liveTranscribeModel = SettingsStore().liveTranscribeModelOverride ?? ""
     @State private var cleanupModel = SettingsStore().cleanupModelOverride ?? ""
+    @State private var batchPresetRaw = SettingsStore().batchTranscriptionModel.rawValue
+    @State private var livePresetRaw = SettingsStore().liveTranscriptionModel.rawValue
     @State private var allowURLAutomation = SettingsStore().allowURLAutomation
 
     enum KeyStatus { case missing, stored, validating, valid, invalid, saveFailed, savedOffline }
@@ -726,6 +807,11 @@ struct AdvancedPane: View {
         // can never drift apart (SettingsStore.usableEndpointURL).
         let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         return !trimmed.isEmpty && SettingsStore.usableEndpointURL(trimmed) == nil
+    }
+
+    private func modelOverrideLooksInvalid(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && GeminiClient.sanitizedModelName(trimmed) == nil
     }
 
     private var customEndpointHost: String? {
@@ -810,13 +896,31 @@ struct AdvancedPane: View {
                         .font(JotUI.TypeScale.labelSmall())
                         .foregroundStyle(JotUI.Colors.error)
                 }
-                TextField("Transcription model", text: $transcribeModel,
-                          prompt: Text(Self.defaultConfig.transcribeModel))
+                TextField("Batch transcription model", text: $transcribeModel,
+                          prompt: Text(batchPresetRaw))
                     .font(JotUI.TypeScale.code)
                     .onChange(of: transcribeModel) { _, value in
                         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
                         settings.setTranscribeModelOverride(trimmed.isEmpty ? nil : trimmed)
                     }
+                if modelOverrideLooksInvalid(transcribeModel) {
+                    Text("Use a bare model ID (e.g. \(BatchTranscriptionModel.default.rawValue)) without spaces or \"models/\" — the selected preset is being used.")
+                        .font(JotUI.TypeScale.labelSmall())
+                        .foregroundStyle(JotUI.Colors.error)
+                }
+                TextField("Live transcription model", text: $liveTranscribeModel,
+                          prompt: Text(livePresetRaw))
+                    .font(JotUI.TypeScale.code)
+                    .onChange(of: liveTranscribeModel) { _, value in
+                        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                        settings.setLiveTranscribeModelOverride(trimmed.isEmpty ? nil : trimmed)
+                        LiveStats(model: settings.geminiConfig.liveTranscribeModel).clearStreak()
+                    }
+                if modelOverrideLooksInvalid(liveTranscribeModel) {
+                    Text("Use a bare model ID (e.g. \(LiveTranscriptionModel.default.rawValue)) without spaces or \"models/\" — the selected preset is being used.")
+                        .font(JotUI.TypeScale.labelSmall())
+                        .foregroundStyle(JotUI.Colors.error)
+                }
                 TextField("Formatting model", text: $cleanupModel,
                           prompt: Text(Self.defaultConfig.cleanupModel))
                     .font(JotUI.TypeScale.code)
@@ -824,10 +928,15 @@ struct AdvancedPane: View {
                         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
                         settings.setCleanupModelOverride(trimmed.isEmpty ? nil : trimmed)
                     }
+                if modelOverrideLooksInvalid(cleanupModel) {
+                    Text("Use a bare model ID (e.g. \(Self.defaultConfig.cleanupModel)) without spaces or \"models/\" — the default is being used.")
+                        .font(JotUI.TypeScale.labelSmall())
+                        .foregroundStyle(JotUI.Colors.error)
+                }
             } header: {
                 Text("Model overrides")
             } footer: {
-                Text("Preview models get renamed — override here if a model 404s. Leave blank for defaults — every edit saves as you type.")
+                Text("Leave blank to use the models selected in Dictation (or defaults). Preview models get renamed — override here with a bare model ID if a model 404s. Every edit saves as you type.")
             }
 
             Section {
@@ -859,7 +968,10 @@ struct AdvancedPane: View {
             legacyEndpoint = settings.usesLegacyTranscribeEndpoint
             endpoint = settings.endpointOverride ?? ""
             transcribeModel = settings.transcribeModelOverride ?? ""
+            liveTranscribeModel = settings.liveTranscribeModelOverride ?? ""
             cleanupModel = settings.cleanupModelOverride ?? ""
+            batchPresetRaw = settings.batchTranscriptionModel.rawValue
+            livePresetRaw = settings.liveTranscriptionModel.rawValue
         }
         // Key saved elsewhere (onboarding, dev-file migration) while this pane is
         // open: refresh the badge — but never clobber in-flight feedback.
@@ -880,9 +992,16 @@ struct AdvancedPane: View {
             } else if changedKey == "transcribeModelOverride" {
                 let latest = settings.transcribeModelOverride ?? ""
                 if transcribeModel != latest { transcribeModel = latest }
+            } else if changedKey == "liveTranscribeModelOverride" {
+                let latest = settings.liveTranscribeModelOverride ?? ""
+                if liveTranscribeModel != latest { liveTranscribeModel = latest }
             } else if changedKey == "cleanupModelOverride" {
                 let latest = settings.cleanupModelOverride ?? ""
                 if cleanupModel != latest { cleanupModel = latest }
+            } else if changedKey == "batchTranscriptionModel" {
+                batchPresetRaw = settings.batchTranscriptionModel.rawValue
+            } else if changedKey == "liveTranscriptionModel" {
+                livePresetRaw = settings.liveTranscriptionModel.rawValue
             }
         }
     }

@@ -52,6 +52,7 @@ public enum HistoryExporter {
         let transcript: String
         let rawTranscript: String?
         let cleanedTranscript: String?
+        let modelID: String?
     }
 
     public static func export(
@@ -123,7 +124,8 @@ public enum HistoryExporter {
                 durationSeconds: record.durationSeconds,
                 transcript: record.displayText,
                 rawTranscript: record.rawTranscript,
-                cleanedTranscript: record.cleanedTranscript
+                cleanedTranscript: record.cleanedTranscript,
+                modelID: record.modelID
             )
         }
         let encoder = JSONEncoder()

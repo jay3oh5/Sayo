@@ -153,12 +153,18 @@ public struct SettingsStore: Sendable {
     }
 
     public var geminiConfig: GeminiConfig {
-        var config = GeminiConfig()
+        var config = GeminiConfig(
+            transcribeModel: batchTranscriptionModel.rawValue,
+            liveTranscribeModel: liveTranscriptionModel.rawValue
+        )
         if let url = Self.usableEndpointURL(Self.defaults.string(forKey: "endpointOverride")) {
             config.endpoint = url
         }
         if let model = GeminiClient.sanitizedModelName(Self.defaults.string(forKey: "transcribeModelOverride")) {
             config.transcribeModel = model
+        }
+        if let model = GeminiClient.sanitizedModelName(Self.defaults.string(forKey: "liveTranscribeModelOverride")) {
+            config.liveTranscribeModel = model
         }
         if let model = GeminiClient.sanitizedModelName(Self.defaults.string(forKey: "cleanupModelOverride")) {
             config.cleanupModel = model
@@ -651,11 +657,46 @@ public struct SettingsStore: Sendable {
         liveTranscription && !usesLegacyTranscribeEndpoint && !hasCustomEndpointOverride
     }
 
+    // MARK: - Transcription model selection
+
+    /// Selected built-in batch transcription model (used unless a valid custom
+    /// `transcribeModelOverride` is set in Settings → Advanced).
+    public var batchTranscriptionModel: BatchTranscriptionModel {
+        Self.defaults.string(forKey: "batchTranscriptionModel")
+            .flatMap(BatchTranscriptionModel.init(rawValue:)) ?? .default
+    }
+
+    public func setBatchTranscriptionModel(_ model: BatchTranscriptionModel) {
+        Self.set(model.rawValue, forKey: "batchTranscriptionModel")
+    }
+
+    /// Selected built-in live streaming transcription model (used unless a valid
+    /// custom `liveTranscribeModelOverride` is set in Settings → Advanced).
+    public var liveTranscriptionModel: LiveTranscriptionModel {
+        Self.defaults.string(forKey: "liveTranscriptionModel")
+            .flatMap(LiveTranscriptionModel.init(rawValue:)) ?? .default
+    }
+
+    public func setLiveTranscriptionModel(_ model: LiveTranscriptionModel) {
+        Self.set(model.rawValue, forKey: "liveTranscriptionModel")
+    }
+
     // Raw override values for the Settings UI — panes must not duplicate the
     // defaults keys (a rename would silently desync display from effect).
     public var endpointOverride: String? { Self.defaults.string(forKey: "endpointOverride") }
     public var transcribeModelOverride: String? { Self.defaults.string(forKey: "transcribeModelOverride") }
+    public var liveTranscribeModelOverride: String? { Self.defaults.string(forKey: "liveTranscribeModelOverride") }
     public var cleanupModelOverride: String? { Self.defaults.string(forKey: "cleanupModelOverride") }
+
+    /// True when a valid, sanitized custom batch model override is actively superseding the preset picker.
+    public var hasEffectiveTranscribeModelOverride: Bool {
+        GeminiClient.sanitizedModelName(transcribeModelOverride) != nil
+    }
+
+    /// True when a valid, sanitized custom live model override is actively superseding the preset picker.
+    public var hasEffectiveLiveTranscribeModelOverride: Bool {
+        GeminiClient.sanitizedModelName(liveTranscribeModelOverride) != nil
+    }
 
     public func setEndpointOverride(_ raw: String?) {
         Self.set(raw, forKey: "endpointOverride")
@@ -663,6 +704,10 @@ public struct SettingsStore: Sendable {
 
     public func setTranscribeModelOverride(_ raw: String?) {
         Self.set(raw, forKey: "transcribeModelOverride")
+    }
+
+    public func setLiveTranscribeModelOverride(_ raw: String?) {
+        Self.set(raw, forKey: "liveTranscribeModelOverride")
     }
 
     public func setCleanupModelOverride(_ raw: String?) {

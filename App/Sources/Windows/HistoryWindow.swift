@@ -722,6 +722,11 @@ private struct RecordDetailSheet: View {
                         metaLabel("Pipeline"); metaValue(String(format: "%.2fs", pipeline))
                     }
                 }
+                if let modelID = record.modelID, !modelID.isEmpty {
+                    GridRow {
+                        metaLabel("Model"); metaValue(modelID)
+                    }
+                }
                 GridRow {
                     metaLabel("Status"); metaValue(HistoryPane.statusDisplayName(record))
                 }

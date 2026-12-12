@@ -19,20 +19,18 @@ import Foundation
 public struct GeminiConfig: Sendable, Equatable {
     public var endpoint: URL
     public var transcribeModel: String
+    public var liveTranscribeModel: String
     public var cleanupModel: String
 
     public init(
         endpoint: URL = URL(string: "https://generativelanguage.googleapis.com")!,
-        // PRODUCT DECISION, not a tunable default: Jot ships on
-        // gemini-3.5-transcribe. Do not swap it, and do not add automatic
-        // substitution — no other model is this product. (The name that 404'd
-        // on 2026-08-18 was the -preview suffix; the graduated name is this
-        // one.) A user can still pin something else in Settings → Advanced.
-        transcribeModel: String = "gemini-3.5-transcribe",
+        transcribeModel: String = BatchTranscriptionModel.default.rawValue,
+        liveTranscribeModel: String = LiveTranscriptionModel.default.rawValue,
         cleanupModel: String = "gemini-3.5-flash-lite"
     ) {
         self.endpoint = endpoint
         self.transcribeModel = transcribeModel
+        self.liveTranscribeModel = liveTranscribeModel
         self.cleanupModel = cleanupModel
     }
 
@@ -257,12 +255,12 @@ public actor GeminiClient {
         case 401:
             throw TranscriptionError.auth
         case 403, 404:
-            // Key authenticated but this model is not available to it — gated,
-            // renamed, or unknown. "Fix your key" would misdirect — name the
-            // model instead.
+            // Key authenticated but this model or endpoint is not available to it —
+            // gated, renamed, or unknown. "Fix your key" would misdirect — name the
+            // model when the error is model-scoped.
             let message = Self.errorMessage(from: data)
             Log.transcription.error("GeminiClient: \(http.statusCode) on \(path, privacy: .public) (\(modelLabel, privacy: .public)) — \(message ?? "no detail", privacy: .private)")
-            guard modelIsInPath else {
+            if !modelIsInPath && !Self.isModelScopedError(message: message, modelLabel: modelLabel) {
                 // The transcription endpoint itself is unreachable for this key.
                 // Retryable, and the copy points at the Advanced escape hatch
                 // rather than at a model the key demonstrably can reach.
@@ -355,7 +353,21 @@ public actor GeminiClient {
         }
     }
 
-    /// interactions envelope: {"id","status","steps":[{"type","content":[{"type","text"}]}],"usage"}
+    /// Distinguishes a model-scoped 403/404 on `/v1beta/interactions`
+    /// (e.g., `Model 'gemini-transcribe-1' not found.`) from an endpoint-level
+    /// 403/404 where the interactions route itself is unavailable to the key.
+    static func isModelScopedError(message: String?, modelLabel: String) -> Bool {
+        guard let message, !message.isEmpty else { return false }
+        let lowered = message.lowercased()
+        if !modelLabel.isEmpty && lowered.contains(modelLabel.lowercased()) {
+            return true
+        }
+        return lowered.contains("model")
+    }
+
+    /// Interactions envelope:
+    ///   - Legacy/current `steps`: `{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"..."}]}]}`
+    ///   - Newer `outputs`:        `{"status":"completed","outputs":[{"type":"text","text":"..."}]}`
     ///
     /// Empty text is returned as "" rather than thrown, exactly as `extractText`
     /// does — GeminiTranscriptionService owns the empty-transcript retry and the
@@ -367,14 +379,19 @@ public actor GeminiClient {
         }
         let status = json["status"] as? String ?? "missing"
         guard status == "completed" else { throw mapInteractionStatus(status, json: json) }
-        guard let steps = json["steps"] as? [[String: Any]] else {
-            throw TranscriptionError.network("no_steps")
+        if let steps = json["steps"] as? [[String: Any]] {
+            return steps
+                .filter { ($0["type"] as? String) == "model_output" }
+                .flatMap { ($0["content"] as? [[String: Any]]) ?? [] }
+                .compactMap { ($0["type"] as? String) == "text" ? $0["text"] as? String : nil }
+                .joined()
         }
-        return steps
-            .filter { ($0["type"] as? String) == "model_output" }
-            .flatMap { ($0["content"] as? [[String: Any]]) ?? [] }
-            .compactMap { ($0["type"] as? String) == "text" ? $0["text"] as? String : nil }
-            .joined()
+        if let outputs = json["outputs"] as? [[String: Any]] {
+            return outputs
+                .compactMap { ($0["type"] as? String) == "text" ? $0["text"] as? String : nil }
+                .joined()
+        }
+        throw TranscriptionError.network("no_steps")
     }
 
     /// HTTP 200 with a non-"completed" status. Unknown statuses map to `.network`

@@ -147,6 +147,8 @@ final class EndToEndAuditFixesTests: XCTestCase {
     // MARK: - GeminiClient.sanitizedModelName & SettingsStore
 
     func testSanitizedModelNameAcceptsValidAndRejectsInjection() {
+        XCTAssertEqual(GeminiClient.sanitizedModelName("gemini-transcribe-1"), "gemini-transcribe-1")
+        XCTAssertEqual(GeminiClient.sanitizedModelName("gemini-transcribe-live-1"), "gemini-transcribe-live-1")
         XCTAssertEqual(GeminiClient.sanitizedModelName("gemini-3.5-transcribe"), "gemini-3.5-transcribe")
         XCTAssertEqual(GeminiClient.sanitizedModelName("  gemini-2.5-flash_lite.001 "), "gemini-2.5-flash_lite.001")
 
@@ -165,6 +167,7 @@ final class EndToEndAuditFixesTests: XCTestCase {
         defer {
             UserDefaults.standard.removeObject(forKey: "endpointOverride")
             UserDefaults.standard.removeObject(forKey: "transcribeModelOverride")
+            UserDefaults.standard.removeObject(forKey: "liveTranscribeModelOverride")
             UserDefaults.standard.removeObject(forKey: "cleanupModelOverride")
             UserDefaults.standard.removeObject(forKey: "liveTranscription")
             UserDefaults.standard.removeObject(forKey: "legacyTranscribeEndpoint")
@@ -172,9 +175,11 @@ final class EndToEndAuditFixesTests: XCTestCase {
 
         let defaults = GeminiConfig()
         store.setTranscribeModelOverride("../../evil?x=1")
+        store.setLiveTranscribeModelOverride("models/gemini-transcribe-live-1")
         store.setCleanupModelOverride("bad model/name")
         let sanitized = store.geminiConfig
         XCTAssertEqual(sanitized.transcribeModel, defaults.transcribeModel)
+        XCTAssertEqual(sanitized.liveTranscribeModel, defaults.liveTranscribeModel)
         XCTAssertEqual(sanitized.cleanupModel, defaults.cleanupModel)
 
         store.setLegacyTranscribeEndpoint(false)

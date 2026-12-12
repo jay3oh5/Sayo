@@ -38,7 +38,11 @@ final class LiveInteractionsProbeTests: XCTestCase {
         let path = env["JOT_PROBE_AUDIO"]!
         try XCTSkipUnless(FileManager.default.fileExists(atPath: path), "JOT_PROBE_AUDIO does not exist: \(path)")
         let audio = try Data(contentsOf: URL(fileURLWithPath: path))
-        return (GeminiClient(apiKey: { key }), audio, GeminiConfig())
+        var config = GeminiConfig()
+        if let overrideModel = GeminiClient.sanitizedModelName(env["JOT_PROBE_MODEL"]) {
+            config.transcribeModel = overrideModel
+        }
+        return (GeminiClient(apiKey: { key }), audio, config)
     }
 
     /// The default path end to end: smart mode must collapse the self-correction
@@ -65,6 +69,26 @@ final class LiveInteractionsProbeTests: XCTestCase {
         )
         XCTAssertFalse(text.isEmpty)
         print("VERBATIM → \(text)")
+    }
+
+    /// Probes every built-in batch model (`gemini-transcribe-1`, `gemini-3.5-transcribe`)
+    /// so regressions or schema differences between generations surface immediately.
+    func testAllBuiltInBatchModelsTranscribeSmartAndVerbatim() async throws {
+        let (client, audio, config) = try requireOptIn()
+        for model in BatchTranscriptionModel.allCases {
+            let smart = try await client.transcribeInteraction(
+                audio: audio, model: model.rawValue, endpoint: config.endpoint,
+                mode: .smart, customVocabulary: ["Sayo", "Kubernetes"], deadline: 60
+            )
+            XCTAssertFalse(smart.isEmpty, "\(model.rawValue) smart returned empty")
+
+            let verbatim = try await client.transcribeInteraction(
+                audio: audio, model: model.rawValue, endpoint: config.endpoint,
+                mode: .verbatim, customVocabulary: ["Sayo", "Kubernetes"], deadline: 60
+            )
+            XCTAssertFalse(verbatim.isEmpty, "\(model.rawValue) verbatim returned empty")
+            print("[\(model.rawValue)] SMART → \(smart)\n[\(model.rawValue)] VERBATIM → \(verbatim)")
+        }
     }
 
     /// The landmine, asserted against the live API rather than only in a comment:
